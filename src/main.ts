@@ -1,60 +1,66 @@
-import './style.css'
-import heroImg from './assets/hero.png'
-import typescriptLogo from './assets/typescript.svg'
-import viteLogo from './assets/vite.svg'
-import { setupCounter } from './counter.ts'
+import './style.css';
+import { CanvasEngine } from './canvas/canvas-engine';
 
-document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
-<section id="center">
-  <div class="hero">
-    <img src="${heroImg}" class="base" width="170" height="179">
-    <img src="${typescriptLogo}" class="framework" alt="TypeScript logo"/>
-    <img src="${viteLogo}" class="vite" alt="Vite logo" />
+const app = document.querySelector<HTMLDivElement>('#app')!;
+
+app.innerHTML = `
+  <div class="toolbar">
+    <button id="tool-pen" class="active">Lápiz</button>
+    <button id="tool-highlighter">Resaltador</button>
+    <button id="tool-eraser">Goma</button>
+    <button class="color-dot active" data-color="#111827" style="background:#111827"></button>
+    <button class="color-dot" data-color="#2563eb" style="background:#2563eb"></button>
+    <button class="color-dot" data-color="#dc2626" style="background:#dc2626"></button>
+    <button class="color-dot" data-color="#16a34a" style="background:#16a34a"></button>
+    <button id="btn-palm" class="active" title="Ignora dedos/palma al escribir">Solo S-Pen: ON</button>
+    <button id="btn-undo">Deshacer</button>
+    <button id="btn-clear">Limpiar</button>
   </div>
-  <div>
-    <h1>Get started</h1>
-    <p>Edit <code>src/main.ts</code> and save to test <code>HMR</code></p>
+  <div class="page-wrapper" id="page-wrapper">
+    <canvas id="static-canvas"></canvas>
+    <canvas id="active-canvas"></canvas>
   </div>
-  <button id="counter" type="button" class="counter"></button>
-</section>
+`;
 
-<div class="ticks"></div>
+const engine = new CanvasEngine(
+  document.getElementById('page-wrapper')!,
+  document.getElementById('static-canvas') as HTMLCanvasElement,
+  document.getElementById('active-canvas') as HTMLCanvasElement
+);
 
-<section id="next-steps">
-  <div id="docs">
-    <svg class="icon" role="presentation" aria-hidden="true"><use href="/icons.svg#documentation-icon"></use></svg>
-    <h2>Documentation</h2>
-    <p>Your questions, answered</p>
-    <ul>
-      <li>
-        <a href="https://vite.dev/" target="_blank">
-          <img class="logo" src="${viteLogo}" alt="" />
-          Explore Vite
-        </a>
-      </li>
-      <li>
-        <a href="https://www.typescriptlang.org" target="_blank">
-          <img class="button-icon" src="${typescriptLogo}" alt="">
-          Learn more
-        </a>
-      </li>
-    </ul>
-  </div>
-  <div id="social">
-    <svg class="icon" role="presentation" aria-hidden="true"><use href="/icons.svg#social-icon"></use></svg>
-    <h2>Connect with us</h2>
-    <p>Join the Vite community</p>
-    <ul>
-      <li><a href="https://github.com/vitejs/vite" target="_blank"><svg class="button-icon" role="presentation" aria-hidden="true"><use href="/icons.svg#github-icon"></use></svg>GitHub</a></li>
-      <li><a href="https://chat.vite.dev/" target="_blank"><svg class="button-icon" role="presentation" aria-hidden="true"><use href="/icons.svg#discord-icon"></use></svg>Discord</a></li>
-      <li><a href="https://x.com/vite_js" target="_blank"><svg class="button-icon" role="presentation" aria-hidden="true"><use href="/icons.svg#x-icon"></use></svg>X.com</a></li>
-      <li><a href="https://bsky.app/profile/vite.dev" target="_blank"><svg class="button-icon" role="presentation" aria-hidden="true"><use href="/icons.svg#bluesky-icon"></use></svg>Bluesky</a></li>
-    </ul>
-  </div>
-</section>
+const toolButtons = ['tool-pen', 'tool-highlighter', 'tool-eraser'].map(
+  (id) => document.getElementById(id)!
+);
 
-<div class="ticks"></div>
-<section id="spacer"></section>
-`
+function setActiveTool(activeId: string, tool: 'pen' | 'highlighter' | 'eraser') {
+  engine.currentTool = tool;
+  toolButtons.forEach((btn) => btn.classList.toggle('active', btn.id === activeId));
+}
 
-setupCounter(document.querySelector<HTMLButtonElement>('#counter')!)
+document.getElementById('tool-pen')!.onclick = () => setActiveTool('tool-pen', 'pen');
+document.getElementById('tool-highlighter')!.onclick = () =>
+  setActiveTool('tool-highlighter', 'highlighter');
+document.getElementById('tool-eraser')!.onclick = () =>
+  setActiveTool('tool-eraser', 'eraser');
+
+const colorDots = document.querySelectorAll<HTMLButtonElement>('.color-dot');
+colorDots.forEach((dot) => {
+  dot.onclick = () => {
+    engine.currentColor = dot.dataset.color || '#111827';
+    colorDots.forEach((d) => d.classList.remove('active'));
+    dot.classList.add('active');
+    if (engine.currentTool === 'eraser') {
+      setActiveTool('tool-pen', 'pen');
+    }
+  };
+});
+
+const palmBtn = document.getElementById('btn-palm')!;
+palmBtn.onclick = () => {
+  engine.palmRejection = !engine.palmRejection;
+  palmBtn.classList.toggle('active', engine.palmRejection);
+  palmBtn.textContent = engine.palmRejection ? 'Solo S-Pen: ON' : 'Solo S-Pen: OFF';
+};
+
+document.getElementById('btn-undo')!.onclick = () => engine.undo();
+document.getElementById('btn-clear')!.onclick = () => engine.clearAll();
