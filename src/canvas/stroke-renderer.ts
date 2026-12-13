@@ -37,7 +37,7 @@ export function renderStrokeToContext(
     thinning: isHighlighter ? 0.1 : 0.55,
     smoothing: 0.5,
     streamline: 0.45,
-    simulatePressure: !stroke.isStylus, // usa la presion cuando viene de un s-pen o apple pencil
+    simulatePressure: !stroke.isStylus, // dejo la presion solo para el lapiz, error anterior
   });
 
   const pathData = getSvgPathFromStroke(outlinePoints);
