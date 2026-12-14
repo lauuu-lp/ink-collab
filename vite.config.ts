@@ -2,8 +2,7 @@ import { defineConfig } from 'vite'
 
 // https://vite.dev/config/
 export default defineConfig({
-  devtools: {
-    // Remove this `apply` property to enable devtools for build as well
-    apply: 'serve',
+  optimizeDeps: {
+    include: ['pdfjs-dist'],  //lo meto para que no me recargue todo el tiempo la pagina con cada pdf subido
   },
-})
+});
