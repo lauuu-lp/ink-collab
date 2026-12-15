@@ -1,5 +1,6 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import type { SavedNotebookState } from '../models/stroke';
 import type { NotebookStorage } from '../storage/notebook-storage';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -7,251 +8,384 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 export interface LoadedImageAsset {
   id: string;
   name: string;
+  blob: Blob;
   bitmap: ImageBitmap;
-  thumbnailUrl: string;
   naturalWidth: number;
   naturalHeight: number;
 }
 
 export interface LoadedPdfAsset {
   id: string;
-  name: string;
+  filename: string;
   numPages: number;
   doc: pdfjsLib.PDFDocumentProxy;
-  loadingTask: ReturnType<typeof pdfjsLib.getDocument>;
-  objectUrl: string;
-  thumbnailCache: Map<number, string>;
+  bytes: Uint8Array;
 }
 
-function makeAssetId(prefix: string): string {
-  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+export interface ExportedAssetsBundle {
+  images: Record<
+    string,
+    { ext: string; mimeType: string; name?: string; bytes: Uint8Array }
+  >;
+  pdfs: Record<string, { filename?: string; bytes: Uint8Array }>;
 }
 
-function canvasToBlob(
-  canvas: HTMLCanvasElement,
-  type = 'image/webp',
-  quality = 0.86
-): Promise<Blob> {
-  return new Promise((resolve, reject) => {
-    canvas.toBlob(
-      (blob) => {
-        if (blob) resolve(blob);
-        else reject(new Error('No se pudo serializar el canvas a Blob'));
-      },
-      type,
-      quality
-    );
-  });
+interface CachedPageBitmap {
+  bitmap: ImageBitmap;
+  width: number;
 }
 
-const MAX_ACTIVE_PAGE_BITMAPS = 3;
+function createAssetId(): string {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 9);
+}
+
+function mimeToExt(mime: string): string {
+  if (mime.includes('jpeg') || mime.includes('jpg')) return 'jpg';
+  if (mime.includes('webp')) return 'webp';
+  if (mime.includes('gif')) return 'gif';
+  return 'png';
+}
+
+async function decodeBlobToImageBitmap(blob: Blob): Promise<ImageBitmap> {
+  try {
+    return await createImageBitmap(blob);
+  } catch {
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('No se pudo decodificar la imagen'));
+        el.src = objectUrl;
+      });
+      const canvas = document.createElement('canvas');
+      canvas.width = img.naturalWidth || img.width || 1;
+      canvas.height = img.naturalHeight || img.height || 1;
+      const ctx = canvas.getContext('2d')!;
+      ctx.drawImage(img, 0, 0);
+      return await createImageBitmap(canvas);
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+}
 
 export class AssetManager {
   private storage: NotebookStorage;
   private images = new Map<string, LoadedImageAsset>();
+  private retainedImages = new Map<string, LoadedImageAsset>();
   private pdfs = new Map<string, LoadedPdfAsset>();
+  private activePdfId: string | null = null;
+  private dismissedPdfPages = new Set<number>();
 
-  private bakedPageBlobs = new Map<string, Blob>();
-  private activePageBitmaps = new Map<string, ImageBitmap>();
-  private pendingPageLoads = new Set<string>();
-  private pdfRenderQueue: Promise<void> = Promise.resolve();
-  private pdfGeneration = 0;
+  private bakedBlobs = new Map<string, Blob>();
+  private pageBitmapCache = new Map<string, CachedPageBitmap>();
+  private pendingPageRenders = new Set<string>();
+
+  private thumbCache = new Map<string, string>();
+  private pendingThumbRenders = new Set<string>();
 
   constructor(storage: NotebookStorage) {
     this.storage = storage;
   }
 
-  private enqueuePdfRender<T>(task: () => Promise<T>): Promise<T> {
-    const run = this.pdfRenderQueue.then(task, task);
-    this.pdfRenderQueue = run.then(
-      () => undefined,
-      () => undefined
-    );
-    return run;
+  private pageKey(pdfId: string, pageNumber: number): string {
+    return `${pdfId}:${pageNumber}`;
   }
 
-  private putActiveBitmap(key: string, bitmap: ImageBitmap): void {
-    const prev = this.activePageBitmaps.get(key);
-    if (prev) {
-      prev.close();
-      this.activePageBitmaps.delete(key);
-    }
-    this.activePageBitmaps.set(key, bitmap);
-
-    while (this.activePageBitmaps.size > MAX_ACTIVE_PAGE_BITMAPS) {
-      const oldestKey = this.activePageBitmaps.keys().next().value;
-      if (!oldestKey) break;
-      const oldest = this.activePageBitmaps.get(oldestKey);
-      oldest?.close();
-      this.activePageBitmaps.delete(oldestKey);
-    }
-  }
-
-  private clearActiveBitmaps(): void {
-    for (const bitmap of this.activePageBitmaps.values()) {
-      bitmap.close();
-    }
-    this.activePageBitmaps.clear();
-  }
-
-  private async decodeImageAsset(
-    id: string,
-    name: string,
-    source: Blob
-  ): Promise<LoadedImageAsset> {
-    const bitmap = await createImageBitmap(source);
-
-    const maxThumb = 180;
-    const scale = Math.min(1, maxThumb / Math.max(bitmap.width, bitmap.height));
-    const tw = Math.max(1, Math.round(bitmap.width * scale));
-    const th = Math.max(1, Math.round(bitmap.height * scale));
-    const off = document.createElement('canvas');
-    off.width = tw;
-    off.height = th;
-    off.getContext('2d')!.drawImage(bitmap, 0, 0, tw, th);
-    const thumbnailUrl = off.toDataURL('image/webp', 0.82);
-    off.width = 0;
-    off.height = 0;
-
-    const asset: LoadedImageAsset = {
-      id,
-      name,
-      bitmap,
-      thumbnailUrl,
-      naturalWidth: bitmap.width,
-      naturalHeight: bitmap.height,
-    };
-
-    this.images.set(id, asset);
-    return asset;
+  private async openPdfDocument(bytes: Uint8Array): Promise<pdfjsLib.PDFDocumentProxy> {
+    const loadingTask = pdfjsLib.getDocument({ data: bytes.slice() });
+    return await loadingTask.promise;
   }
 
   public async restoreFromStorage(): Promise<void> {
-    // 1. restaurar imagenes ya subidas
-    const savedImages = await this.storage.getAllImages();
-    for (const rec of savedImages) {
-      if (!this.images.has(rec.id)) {
+    try {
+      const savedImages = await this.storage.getAllImages();
+      for (const rec of savedImages) {
+        if (!rec?.blob) continue;
         try {
-          await this.decodeImageAsset(rec.id, rec.name, rec.blob);
-        } catch (err) {
-          console.error('Error restaurando imagen:', err);
+          const bitmap = await decodeBlobToImageBitmap(rec.blob);
+          this.images.set(rec.id, {
+            id: rec.id,
+            name: rec.name || 'Imagen',
+            blob: rec.blob,
+            bitmap,
+            naturalWidth: bitmap.width,
+            naturalHeight: bitmap.height,
+          });
+        } catch (imgErr) {
+          console.warn('Imagen omitida al restaurar:', imgErr);
         }
       }
+    } catch (err) {
+      console.error('Error restaurando imágenes desde IndexedDB:', err);
     }
 
-    // 2. restaurar paginas de PDF en lienzos
-    const savedPdfBlobs = await this.storage.getAllPdfPageBlobs();
-    for (const [key, blob] of savedPdfBlobs.entries()) {
-      this.bakedPageBlobs.set(key, blob);
-    }
-
-    // 3. restaurar ultimo PDF en barra lateral izquierda
-    const activePdf = await this.storage.getActivePdf();
-    if (activePdf && this.pdfs.size === 0) {
-      try {
-        await this.loadPdfFromBlob(activePdf.id, activePdf.name, activePdf.blob, false);
-      } catch (err) {
-        console.error('Error restaurando PDF activo:', err);
+    try {
+      const activePdf = await this.storage.getActivePdf();
+      if (activePdf?.blob) {
+        const buf = await activePdf.blob.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        const doc = await this.openPdfDocument(bytes);
+        this.pdfs.set(activePdf.id, {
+          id: activePdf.id,
+          filename: activePdf.name || 'documento.pdf',
+          numPages: doc.numPages,
+          doc,
+          bytes,
+        });
+        this.activePdfId = activePdf.id;
+        this.dismissedPdfPages.clear();
       }
+    } catch (err) {
+      console.error('Error restaurando PDF activo desde IndexedDB:', err);
     }
-  }
 
-  public async discardAllPdfs(): Promise<void> {
-    this.pdfGeneration++;
-    this.pendingPageLoads.clear();
-    this.clearActiveBitmaps();
-
-    const existing = Array.from(this.pdfs.values());
-    this.pdfs.clear();
-
-    for (const pdf of existing) {
-      pdf.thumbnailCache.clear();
-      try {
-        await pdf.doc.cleanup();
-        await pdf.loadingTask.destroy();
-      } catch {
-        // ignorara si estaba cerrada ya
+    try {
+      const savedPageBlobs = await this.storage.getAllPdfPageBlobs();
+      if (savedPageBlobs instanceof Map) {
+        for (const [k, blob] of savedPageBlobs.entries()) {
+          if (blob) this.bakedBlobs.set(k, blob);
+        }
       }
-      URL.revokeObjectURL(pdf.objectUrl);
+    } catch (err) {
+      console.error('Error restaurando páginas horneadas de PDF:', err);
     }
-
-    await new Promise((r) => window.setTimeout(r, 60));
-  }
-
-  public async addImageFile(file: File): Promise<LoadedImageAsset> {
-    const id = makeAssetId('img');
-    const asset = await this.decodeImageAsset(id, file.name, file);
-    void this.storage.saveImage({ id, name: file.name, blob: file });
-    return asset;
   }
 
   public getImageAsset(id: string): LoadedImageAsset | undefined {
-    return this.images.get(id);
+    return this.images.get(id) ?? this.retainedImages.get(id);
   }
 
   public getAllImages(): LoadedImageAsset[] {
     return Array.from(this.images.values());
   }
 
-  private async loadPdfFromBlob(
-    id: string,
-    name: string,
-    blob: Blob,
-    persistToStorage: boolean
-  ): Promise<LoadedPdfAsset> {
-    await this.discardAllPdfs();
+  public async addImageFile(file: File): Promise<LoadedImageAsset> {
+    return this.addImageBlob(file, file.name);
+  }
 
-    const gen = this.pdfGeneration;
-    const objectUrl = URL.createObjectURL(blob);
-    const loadingTask = pdfjsLib.getDocument({ url: objectUrl });
+  public async addImageBlob(blob: Blob, name = 'Imagen'): Promise<LoadedImageAsset> {
+    const id = createAssetId();
+    const bitmap = await decodeBlobToImageBitmap(blob);
+    const asset: LoadedImageAsset = {
+      id,
+      name,
+      blob,
+      bitmap,
+      naturalWidth: bitmap.width,
+      naturalHeight: bitmap.height,
+    };
+    this.images.set(id, asset);
+    void this.storage
+      .saveImage({ id, name, blob })
+      .catch((err) => console.warn('No se pudo persistir imagen en IndexedDB:', err));
+    return asset;
+  }
 
+  public async removeImage(id: string): Promise<void> {
+    const existing = this.images.get(id);
+    if (existing) {
+      this.retainedImages.set(id, existing);
+      this.images.delete(id);
+    }
     try {
-      const doc = await loadingTask.promise;
-
-      if (gen !== this.pdfGeneration) {
-        await doc.cleanup();
-        await loadingTask.destroy();
-        URL.revokeObjectURL(objectUrl);
-        throw new Error('Carga de PDF cancelada por una más reciente');
-      }
-
-      const asset: LoadedPdfAsset = {
-        id,
-        name,
-        numPages: doc.numPages,
-        doc,
-        loadingTask,
-        objectUrl,
-        thumbnailCache: new Map<number, string>(),
-      };
-
-      this.pdfs.set(id, asset);
-      if (persistToStorage) {
-        void this.storage.saveActivePdf({ id, name, blob });
-      }
-      return asset;
+      await this.storage.deleteImage(id);
     } catch (err) {
-      try {
-        await loadingTask.destroy();
-      } catch {
-        // ignorar si esta destruida ya
-      }
-      URL.revokeObjectURL(objectUrl);
-      throw err;
+      console.warn('No se pudo eliminar imagen de IndexedDB:', err);
     }
   }
 
+  public async clearAllImages(): Promise<void> {
+    for (const [id, asset] of this.images.entries()) {
+      this.retainedImages.set(id, asset);
+    }
+    this.images.clear();
+    try {
+      await this.storage.clearAllImages();
+    } catch (err) {
+      console.warn('No se pudieron limpiar imágenes de IndexedDB:', err);
+    }
+  }
+
+  public async restoreImageBlobWithId(
+    preferredId: string,
+    blob: Blob,
+    name = 'Imagen'
+  ): Promise<string> {
+    const id = preferredId || createAssetId();
+    const existing = this.images.get(id) ?? this.retainedImages.get(id);
+    if (existing) {
+      existing.bitmap.close();
+      this.retainedImages.delete(id);
+    }
+    const bitmap = await decodeBlobToImageBitmap(blob);
+    this.images.set(id, {
+      id,
+      name,
+      blob,
+      bitmap,
+      naturalWidth: bitmap.width,
+      naturalHeight: bitmap.height,
+    });
+    void this.storage
+      .saveImage({ id, name, blob })
+      .catch((err) => console.warn('No se pudo persistir imagen restaurada:', err));
+    return id;
+  }
+
+  public getPdfAsset(pdfId: string): LoadedPdfAsset | undefined {
+    return this.pdfs.get(pdfId);
+  }
+
+  public getActivePdf(): LoadedPdfAsset | undefined {
+    if (!this.activePdfId) return undefined;
+    return this.pdfs.get(this.activePdfId);
+  }
+
+  public getVisiblePdfPages(pdfId: string): number[] {
+    const pdf = this.pdfs.get(pdfId);
+    if (!pdf) return [];
+    const pages: number[] = [];
+    for (let p = 1; p <= pdf.numPages; p++) {
+      if (pdfId !== this.activePdfId || !this.dismissedPdfPages.has(p)) {
+        pages.push(p);
+      }
+    }
+    return pages;
+  }
+
+  public async removePdfPageFromDrawer(pdfId: string, pageNumber: number): Promise<void> {
+    if (this.activePdfId !== pdfId) return;
+    const pdf = this.pdfs.get(pdfId);
+    if (!pdf) return;
+
+    this.dismissedPdfPages.add(pageNumber);
+    this.thumbCache.delete(this.pageKey(pdfId, pageNumber));
+
+    if (this.dismissedPdfPages.size >= pdf.numPages) {
+      await this.clearActivePdf();
+    }
+  }
+
+  public async clearActivePdf(): Promise<void> {
+    this.clearActivePdfCaches();
+    this.pdfs.clear();
+    this.activePdfId = null;
+    this.dismissedPdfPages.clear();
+    try {
+      await this.storage.clearActivePdf();
+    } catch (err) {
+      console.warn('No se pudo limpiar PDF activo de IndexedDB:', err);
+    }
+  }
+
+  private clearActivePdfCaches(): void {
+    for (const cached of this.pageBitmapCache.values()) {
+      cached.bitmap.close();
+    }
+    this.pageBitmapCache.clear();
+    this.pendingPageRenders.clear();
+    this.thumbCache.clear();
+    this.pendingThumbRenders.clear();
+  }
+
   public async addPdfFile(file: File): Promise<LoadedPdfAsset> {
-    const id = makeAssetId('pdf');
-    return this.loadPdfFromBlob(id, file.name, file, true);
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const doc = await this.openPdfDocument(bytes);
+
+    const id = createAssetId();
+    this.clearActivePdfCaches();
+    this.pdfs.clear();
+    this.dismissedPdfPages.clear();
+
+    const asset: LoadedPdfAsset = {
+      id,
+      filename: file.name,
+      numPages: doc.numPages,
+      doc,
+      bytes,
+    };
+    this.pdfs.set(id, asset);
+    this.activePdfId = id;
+
+    const copyForBlob = new Uint8Array(bytes.byteLength);
+    copyForBlob.set(bytes);
+    const pdfBlob = new Blob([copyForBlob], { type: 'application/pdf' });
+    void this.storage
+      .saveActivePdf({ id, name: file.name, blob: pdfBlob })
+      .catch((err) => console.warn('No se pudo persistir PDF activo en IndexedDB:', err));
+
+    return asset;
   }
 
-  public getPdfAsset(id: string): LoadedPdfAsset | undefined {
-    return this.pdfs.get(id);
+  public async restorePdfBytesWithId(
+    preferredId: string,
+    bytes: Uint8Array,
+    filename = 'documento.pdf'
+  ): Promise<string> {
+    const id = preferredId || createAssetId();
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+
+    const doc = await this.openPdfDocument(copy);
+
+    this.pdfs.set(id, {
+      id,
+      filename,
+      numPages: doc.numPages,
+      doc,
+      bytes: copy,
+    });
+    this.activePdfId = id;
+    this.dismissedPdfPages.clear();
+
+    const pdfBlob = new Blob([copy], { type: 'application/pdf' });
+    void this.storage
+      .saveActivePdf({ id, name: filename, blob: pdfBlob })
+      .catch((err) => console.warn('No se pudo persistir PDF restaurado:', err));
+
+    return id;
   }
 
-  public getAllPdfs(): LoadedPdfAsset[] {
-    return Array.from(this.pdfs.values());
+  private async renderPdfPageToCanvas(
+    pdf: LoadedPdfAsset,
+    pageNumber: number,
+    targetWidth: number
+  ): Promise<HTMLCanvasElement> {
+    const page = await pdf.doc.getPage(pageNumber);
+    const unscaled = page.getViewport({ scale: 1 });
+    const scale = Math.max(0.5, targetWidth / Math.max(1, unscaled.width));
+    const viewport = page.getViewport({ scale });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(viewport.width);
+    canvas.height = Math.round(viewport.height);
+    const ctx = canvas.getContext('2d')!;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    await page.render({
+      canvasContext: ctx,
+      viewport,
+      canvas,
+    } as Parameters<typeof page.render>[0]).promise;
+    page.cleanup();
+    return canvas;
+  }
+
+  private canvasToCompressedBlob(canvas: HTMLCanvasElement, quality = 0.9): Promise<Blob> {
+    return new Promise((resolve, reject) => {
+      canvas.toBlob(
+        (blob) => {
+          if (blob) resolve(blob);
+          else reject(new Error('No se pudo generar blob de página PDF'));
+        },
+        'image/webp',
+        quality
+      );
+    });
   }
 
   public async bakePdfPages(
@@ -259,170 +393,176 @@ export class AssetManager {
     pageNumbers: number[],
     onProgress?: (done: number, total: number) => void
   ): Promise<void> {
-    const asset = this.pdfs.get(pdfId);
-    if (!asset) return;
+    const pdf = this.pdfs.get(pdfId);
+    if (!pdf) return;
 
-    const total = pageNumbers.length;
-    for (let i = 0; i < total; i++) {
-      const pageNumber = pageNumbers[i];
-      const key = `${pdfId}:${pageNumber}`;
+    const uniquePages = Array.from(new Set(pageNumbers));
+    for (let i = 0; i < uniquePages.length; i++) {
+      const pageNum = uniquePages[i];
+      onProgress?.(i + 1, uniquePages.length);
+      const key = this.pageKey(pdfId, pageNum);
 
-      if (!this.bakedPageBlobs.has(key)) {
-        await this.enqueuePdfRender(async () => {
-          if (this.bakedPageBlobs.has(key) || !this.pdfs.has(pdfId)) return;
-          let page: pdfjsLib.PDFPageProxy | null = null;
-          try {
-            page = await asset.doc.getPage(pageNumber);
-            const baseViewport = page.getViewport({ scale: 1 });
-            const scale = 1350 / baseViewport.width;
-            const viewport = page.getViewport({ scale });
+      if (!this.bakedBlobs.has(key)) {
+        const canvas = await this.renderPdfPageToCanvas(pdf, pageNum, 1800);
+        try {
+          const blob = await this.canvasToCompressedBlob(canvas, 0.92);
+          this.bakedBlobs.set(key, blob);
+          void this.storage
+            .savePdfPageBlob(key, blob)
+            .catch((err) => console.warn('Error guardando página PDF en IndexedDB:', err));
 
-            const off = document.createElement('canvas');
-            off.width = Math.max(1, Math.floor(viewport.width));
-            off.height = Math.max(1, Math.floor(viewport.height));
-
-            await page.render({ canvas: off, viewport }).promise;
-            const blob = await canvasToBlob(off, 'image/webp', 0.86);
-            off.width = 0;
-            off.height = 0;
-
-            this.bakedPageBlobs.set(key, blob);
-            void this.storage.savePdfPageBlob(key, blob);
-          } finally {
-            page?.cleanup();
-          }
-        });
+          const bitmap = await createImageBitmap(blob);
+          const old = this.pageBitmapCache.get(key);
+          old?.bitmap.close();
+          this.pageBitmapCache.set(key, { bitmap, width: bitmap.width });
+        } finally {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
       }
-
-      onProgress?.(i + 1, total);
     }
   }
 
-  public async getPdfThumbnail(pdfId: string, pageNumber: number): Promise<string | null> {
-    const asset = this.pdfs.get(pdfId);
-    if (!asset) return null;
-
-    const cached = asset.thumbnailCache.get(pageNumber);
-    if (cached) return cached;
-
-    const gen = this.pdfGeneration;
-
-    return this.enqueuePdfRender(async () => {
-      if (gen !== this.pdfGeneration || !this.pdfs.has(pdfId)) return null;
-
-      const again = asset.thumbnailCache.get(pageNumber);
-      if (again) return again;
-
-      let page: pdfjsLib.PDFPageProxy | null = null;
-      try {
-        page = await asset.doc.getPage(pageNumber);
-        if (gen !== this.pdfGeneration) return null;
-
-        const baseViewport = page.getViewport({ scale: 1 });
-        const scale = 130 / baseViewport.width;
-        const viewport = page.getViewport({ scale });
-
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.floor(viewport.width));
-        canvas.height = Math.max(1, Math.floor(viewport.height));
-
-        await page.render({ canvas, viewport }).promise;
-        const url = canvas.toDataURL('image/webp', 0.78);
-        canvas.width = 0;
-        canvas.height = 0;
-
-        if (gen === this.pdfGeneration) {
-          asset.thumbnailCache.set(pageNumber, url);
-          return url;
-        }
-        return null;
-      } catch (err) {
-        if (gen === this.pdfGeneration) {
-          console.error(`Error generando miniatura pág. ${pageNumber}:`, err);
-        }
-        return null;
-      } finally {
-        page?.cleanup();
-      }
-    });
-  }
-
   public getCachedActiveBitmap(pdfId: string, pageNumber: number): ImageBitmap | null {
-    return this.activePageBitmaps.get(`${pdfId}:${pageNumber}`) || null;
+    return this.pageBitmapCache.get(this.pageKey(pdfId, pageNumber))?.bitmap ?? null;
   }
 
   public requestPdfPageBitmap(
     pdfId: string,
     pageNumber: number,
-    onReady: () => void
+    onReady: () => void,
+    desiredWidth = 1400
   ): ImageBitmap | null {
-    const key = `${pdfId}:${pageNumber}`;
-    const existing = this.activePageBitmaps.get(key);
+    const key = this.pageKey(pdfId, pageNumber);
+    const cached = this.pageBitmapCache.get(key);
+    const pdf = this.pdfs.get(pdfId);
+
+    // marco 3 escalones para evitar que me reescalerice los pdf, me tranca todo el zoom sino
+    const clamped = Math.min(3000, Math.max(1200, desiredWidth));
+    const targetWidth = clamped <= 1500 ? 1400 : clamped <= 2300 ? 2200 : 3000;
+
+    if (cached && (!pdf || cached.width >= targetWidth)) {
+      return cached.bitmap;
+    }
+
+    if (!this.pendingPageRenders.has(key)) {
+      this.pendingPageRenders.add(key);
+      void (async () => {
+        try {
+          if (pdf) {
+            const canvas = await this.renderPdfPageToCanvas(pdf, pageNumber, targetWidth);
+            try {
+              const bitmap = await createImageBitmap(canvas);
+              const prev = this.pageBitmapCache.get(key);
+              prev?.bitmap.close();
+              this.pageBitmapCache.set(key, { bitmap, width: bitmap.width });
+            } finally {
+              canvas.width = 0;
+              canvas.height = 0;
+            }
+            onReady();
+          } else {
+            const baked = this.bakedBlobs.get(key);
+            if (baked) {
+              const bitmap = await createImageBitmap(baked);
+              const prev = this.pageBitmapCache.get(key);
+              prev?.bitmap.close();
+              this.pageBitmapCache.set(key, { bitmap, width: bitmap.width });
+              onReady();
+            }
+          }
+        } catch (err) {
+          console.error(`Error renderizando página PDF ${pageNumber}:`, err);
+        } finally {
+          this.pendingPageRenders.delete(key);
+        }
+      })();
+    }
+
+    return cached?.bitmap ?? null;
+  }
+
+
+  public requestPdfThumbnail(
+    pdfId: string,
+    pageNumber: number,
+    onReady: (dataUrl: string) => void
+  ): string | null {
+    const key = this.pageKey(pdfId, pageNumber);
+    const existing = this.thumbCache.get(key);
     if (existing) {
-      this.activePageBitmaps.delete(key);
-      this.activePageBitmaps.set(key, existing);
       return existing;
     }
 
-    if (this.pendingPageLoads.has(key)) return null;
-
-    const bakedBlob = this.bakedPageBlobs.get(key);
-    if (bakedBlob) {
-      this.pendingPageLoads.add(key);
-      createImageBitmap(bakedBlob)
-        .then((bitmap) => {
-          this.putActiveBitmap(key, bitmap);
-          onReady();
-        })
-        .catch((err) => console.error('Error decodificando página PDF:', err))
-        .finally(() => {
-          this.pendingPageLoads.delete(key);
-        });
+    const pdf = this.pdfs.get(pdfId);
+    if (!pdf || this.pendingThumbRenders.has(key)) {
       return null;
     }
 
-    const asset = this.pdfs.get(pdfId);
-    if (!asset) return null;
-
-    this.pendingPageLoads.add(key);
-    const gen = this.pdfGeneration;
-
-    this.enqueuePdfRender(async () => {
-      let page: pdfjsLib.PDFPageProxy | null = null;
+    this.pendingThumbRenders.add(key);
+    void (async () => {
       try {
-        if (gen !== this.pdfGeneration || !this.pdfs.has(pdfId)) return;
-        page = await asset.doc.getPage(pageNumber);
-        if (gen !== this.pdfGeneration) return;
-
-        const baseViewport = page.getViewport({ scale: 1 });
-        const scale = 1350 / baseViewport.width;
-        const viewport = page.getViewport({ scale });
-
-        const off = document.createElement('canvas');
-        off.width = Math.max(1, Math.floor(viewport.width));
-        off.height = Math.max(1, Math.floor(viewport.height));
-
-        await page.render({ canvas: off, viewport }).promise;
-        const blob = await canvasToBlob(off, 'image/webp', 0.86);
-        off.width = 0;
-        off.height = 0;
-
-        this.bakedPageBlobs.set(key, blob);
-        void this.storage.savePdfPageBlob(key, blob);
-
-        const bitmap = await createImageBitmap(blob);
-        this.putActiveBitmap(key, bitmap);
-        onReady();
-      } catch (err) {
-        if (gen === this.pdfGeneration) {
-          console.error('Error renderizando página PDF:', err);
+        const canvas = await this.renderPdfPageToCanvas(pdf, pageNumber, 220);
+        try {
+          const dataUrl = canvas.toDataURL('image/webp', 0.8);
+          this.thumbCache.set(key, dataUrl);
+          onReady(dataUrl);
+        } finally {
+          canvas.width = 0;
+          canvas.height = 0;
         }
+      } catch (err) {
+        console.error(`Error generando miniatura PDF ${pageNumber}:`, err);
       } finally {
-        page?.cleanup();
-        this.pendingPageLoads.delete(key);
+        this.pendingThumbRenders.delete(key);
       }
-    });
+    })();
 
     return null;
+  }
+
+  public async exportReferencedAssets(
+    notebook: SavedNotebookState
+  ): Promise<ExportedAssetsBundle> {
+    const bundle: ExportedAssetsBundle = {
+      images: {},
+      pdfs: {},
+    };
+
+    const usedImageIds = new Set<string>();
+    const usedPdfIds = new Set<string>();
+
+    for (const page of notebook.pages) {
+      if (page.pdfBackground?.pdfId) {
+        usedPdfIds.add(page.pdfBackground.pdfId);
+      }
+      for (const im of page.images || []) {
+        if (im.assetId) usedImageIds.add(im.assetId);
+      }
+    }
+
+    for (const imgId of usedImageIds) {
+      const asset = this.getImageAsset(imgId);
+      if (!asset) continue;
+      const buf = await asset.blob.arrayBuffer();
+      const mimeType = asset.blob.type || 'image/png';
+      bundle.images[imgId] = {
+        ext: mimeToExt(mimeType),
+        mimeType,
+        name: asset.name,
+        bytes: new Uint8Array(buf),
+      };
+    }
+
+    for (const pdfId of usedPdfIds) {
+      const pdf = this.pdfs.get(pdfId);
+      if (!pdf) continue;
+      bundle.pdfs[pdfId] = {
+        filename: pdf.filename,
+        bytes: pdf.bytes,
+      };
+    }
+
+    return bundle;
   }
 }

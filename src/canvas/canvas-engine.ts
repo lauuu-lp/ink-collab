@@ -2,6 +2,8 @@ import {
   PAGE_HEIGHT,
   PAGE_WIDTH,
   type BoundingBox,
+  type EraserMode,
+  type GeometricShape,
   type ImageObject,
   type PageData,
   type PageSnapshot,
@@ -14,13 +16,77 @@ import {
 } from '../models/stroke';
 import type { AssetManager } from '../pdf/asset-manager';
 import { renderPageBackground } from './page-background';
+import {
+  getShapeControlPoints,
+  recognizeGeometricShape,
+  snapLineEndpoint,
+  type RecognizedShapeKind,
+} from './shape-recognizer';
 import { renderStrokeToContext } from './stroke-renderer';
 
 function createId(): string {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 9);
 }
 
-function computeStrokeBBox(points: StrokePoint[], padding = 8): BoundingBox {
+function cloneShape(shape?: GeometricShape): GeometricShape | undefined {
+  if (!shape) return undefined;
+  if (shape.kind === 'line') return { ...shape };
+  if (shape.kind === 'polygon') {
+    return {
+      kind: 'polygon',
+      vertices: shape.vertices.map((v) => ({ x: v.x, y: v.y })),
+    };
+  }
+  return { ...shape };
+}
+
+function computeShapeBBox(shape: GeometricShape, padding: number): BoundingBox {
+  if (shape.kind === 'line') {
+    return {
+      minX: Math.min(shape.x1, shape.x2) - padding,
+      minY: Math.min(shape.y1, shape.y2) - padding,
+      maxX: Math.max(shape.x1, shape.x2) + padding,
+      maxY: Math.max(shape.y1, shape.y2) + padding,
+    };
+  }
+  if (shape.kind === 'polygon') {
+    let minX = Infinity,
+      minY = Infinity,
+      maxX = -Infinity,
+      maxY = -Infinity;
+    for (const v of shape.vertices) {
+      if (v.x < minX) minX = v.x;
+      if (v.y < minY) minY = v.y;
+      if (v.x > maxX) maxX = v.x;
+      if (v.y > maxY) maxY = v.y;
+    }
+    return {
+      minX: minX - padding,
+      minY: minY - padding,
+      maxX: maxX + padding,
+      maxY: maxY + padding,
+    };
+  }
+  const cos = Math.cos(shape.rotation);
+  const sin = Math.sin(shape.rotation);
+  const wx = Math.hypot(shape.rx * cos, shape.ry * sin);
+  const hy = Math.hypot(shape.rx * sin, shape.ry * cos);
+  return {
+    minX: shape.cx - wx - padding,
+    minY: shape.cy - hy - padding,
+    maxX: shape.cx + wx + padding,
+    maxY: shape.cy + hy + padding,
+  };
+}
+
+function computeStrokeBBox(
+  points: StrokePoint[],
+  padding = 8,
+  shape?: GeometricShape
+): BoundingBox {
+  if (shape) {
+    return computeShapeBBox(shape, padding);
+  }
   let minX = Infinity,
     minY = Infinity,
     maxX = -Infinity,
@@ -39,36 +105,316 @@ function computeStrokeBBox(points: StrokePoint[], padding = 8): BoundingBox {
   };
 }
 
+function rotatePoint(
+  px: number,
+  py: number,
+  cx: number,
+  cy: number,
+  angle: number
+): { x: number; y: number } {
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  const dx = px - cx;
+  const dy = py - cy;
+  return {
+    x: cx + dx * cos - dy * sin,
+    y: cy + dx * sin + dy * cos,
+  };
+}
+
+function distToSegment(
+  px: number,
+  py: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number
+): number {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) return Math.hypot(px - x1, py - y1);
+  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+}
+
+function isPointNearShape(
+  shape: GeometricShape,
+  pt: { x: number; y: number },
+  tol: number
+): boolean {
+  if (shape.kind === 'line') {
+    return distToSegment(pt.x, pt.y, shape.x1, shape.y1, shape.x2, shape.y2) <= tol;
+  }
+  if (shape.kind === 'polygon') {
+    const verts = shape.vertices;
+    for (let i = 0; i < verts.length; i++) {
+      const a = verts[i];
+      const b = verts[(i + 1) % verts.length];
+      if (distToSegment(pt.x, pt.y, a.x, a.y, b.x, b.y) <= tol) return true;
+    }
+    return false;
+  }
+
+  const dx = pt.x - shape.cx;
+  const dy = pt.y - shape.cy;
+  const cos = Math.cos(-shape.rotation);
+  const sin = Math.sin(-shape.rotation);
+  const lx = dx * cos - dy * sin;
+  const ly = dx * sin + dy * cos;
+
+  const outerRx = shape.rx + tol;
+  const outerRy = shape.ry + tol;
+  const outerNorm = (lx * lx) / (outerRx * outerRx) + (ly * ly) / (outerRy * outerRy);
+  if (outerNorm > 1) return false;
+
+  const innerRx = shape.rx - tol;
+  const innerRy = shape.ry - tol;
+  if (innerRx <= 0 || innerRy <= 0) return true;
+
+  const innerNorm = (lx * lx) / (innerRx * innerRx) + (ly * ly) / (innerRy * innerRy);
+  return innerNorm >= 1;
+}
+
+function sampleShapeToPoints(shape: GeometricShape): StrokePoint[] {
+  const step = 4;
+  const pts: StrokePoint[] = [];
+
+  const pushSegment = (
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    includeFirst: boolean
+  ) => {
+    const dist = Math.hypot(x2 - x1, y2 - y1);
+    const steps = Math.max(1, Math.ceil(dist / step));
+    const startIdx = includeFirst ? 0 : 1;
+    for (let i = startIdx; i <= steps; i++) {
+      const t = i / steps;
+      pts.push({
+        x: x1 + (x2 - x1) * t,
+        y: y1 + (y2 - y1) * t,
+        pressure: 0.5,
+      });
+    }
+  };
+
+  if (shape.kind === 'line') {
+    pushSegment(shape.x1, shape.y1, shape.x2, shape.y2, true);
+    return pts;
+  }
+
+  if (shape.kind === 'polygon') {
+    const verts = shape.vertices;
+    for (let i = 0; i < verts.length; i++) {
+      const a = verts[i];
+      const b = verts[(i + 1) % verts.length];
+      pushSegment(a.x, a.y, b.x, b.y, i === 0);
+    }
+    return pts;
+  }
+
+  const approxPerim =
+    Math.PI *
+    (3 * (shape.rx + shape.ry) -
+      Math.sqrt((3 * shape.rx + shape.ry) * (shape.rx + 3 * shape.ry)));
+  const count = Math.max(24, Math.ceil(approxPerim / step));
+  const cosR = Math.cos(shape.rotation);
+  const sinR = Math.sin(shape.rotation);
+
+  for (let i = 0; i <= count; i++) {
+    const theta = (i / count) * Math.PI * 2;
+    const lx = shape.rx * Math.cos(theta);
+    const ly = shape.ry * Math.sin(theta);
+    pts.push({
+      x: shape.cx + lx * cosR - ly * sinR,
+      y: shape.cy + lx * sinR + ly * cosR,
+      pressure: 0.5,
+    });
+  }
+  return pts;
+}
+
+function lerpStrokePoint(a: StrokePoint, b: StrokePoint, t: number): StrokePoint {
+  return {
+    x: a.x + (b.x - a.x) * t,
+    y: a.y + (b.y - a.y) * t,
+    pressure: a.pressure + (b.pressure - a.pressure) * t,
+  };
+}
+
+function findCircleBoundaryT(
+  a: StrokePoint,
+  b: StrokePoint,
+  center: { x: number; y: number },
+  radius: number,
+  tStart: number,
+  tEnd: number
+): number {
+  let lo = tStart;
+  let hi = tEnd;
+  const loOutside =
+    Math.hypot(a.x + (b.x - a.x) * lo - center.x, a.y + (b.y - a.y) * lo - center.y) > radius;
+
+  for (let iter = 0; iter < 8; iter++) {
+    const mid = (lo + hi) * 0.5;
+    const d = Math.hypot(
+      a.x + (b.x - a.x) * mid - center.x,
+      a.y + (b.y - a.y) * mid - center.y
+    );
+    const midOutside = d > radius;
+    if (midOutside === loOutside) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return (lo + hi) * 0.5;
+}
+
+function splitPointsByEraserCircle(
+  points: StrokePoint[],
+  center: { x: number; y: number },
+  radius: number
+): StrokePoint[][] {
+  if (points.length === 0) return [];
+  if (points.length === 1) {
+    const d = Math.hypot(points[0].x - center.x, points[0].y - center.y);
+    return d > radius ? [[{ ...points[0] }]] : [];
+  }
+
+  const runs: StrokePoint[][] = [];
+  let currentRun: StrokePoint[] = [];
+
+  const firstOutside = Math.hypot(points[0].x - center.x, points[0].y - center.y) > radius;
+  if (firstOutside) {
+    currentRun.push({ ...points[0] });
+  }
+
+  for (let i = 0; i < points.length - 1; i++) {
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    const d1 = Math.hypot(p1.x - center.x, p1.y - center.y);
+    const d2 = Math.hypot(p2.x - center.x, p2.y - center.y);
+    const out1 = d1 > radius;
+    const out2 = d2 > radius;
+
+    if (out1 && out2) {
+      const segDist = distToSegment(center.x, center.y, p1.x, p1.y, p2.x, p2.y);
+      if (segDist <= radius) {
+        const dx = p2.x - p1.x;
+        const dy = p2.y - p1.y;
+        const lenSq = dx * dx + dy * dy;
+        const tMid =
+          lenSq > 0
+            ? Math.max(0, Math.min(1, ((center.x - p1.x) * dx + (center.y - p1.y) * dy) / lenSq))
+            : 0.5;
+        const tEnter = findCircleBoundaryT(p1, p2, center, radius, 0, tMid);
+        const tExit = findCircleBoundaryT(p1, p2, center, radius, tMid, 1);
+
+        currentRun.push(lerpStrokePoint(p1, p2, tEnter));
+        if (currentRun.length >= 2) runs.push(currentRun);
+
+        currentRun = [lerpStrokePoint(p1, p2, tExit), { ...p2 }];
+      } else {
+        currentRun.push({ ...p2 });
+      }
+    } else if (out1 && !out2) {
+      const tEnter = findCircleBoundaryT(p1, p2, center, radius, 0, 1);
+      currentRun.push(lerpStrokePoint(p1, p2, tEnter));
+      if (currentRun.length >= 2) runs.push(currentRun);
+      currentRun = [];
+    } else if (!out1 && out2) {
+      const tExit = findCircleBoundaryT(p1, p2, center, radius, 0, 1);
+      currentRun = [lerpStrokePoint(p1, p2, tExit), { ...p2 }];
+    }
+  }
+
+  if (currentRun.length >= 2) {
+    runs.push(currentRun);
+  }
+
+  return runs;
+}
+
+export interface SelectionSummary {
+  hasSelection: boolean;
+  strokeCount: number;
+  imageCount: number;
+  isSingleImage: boolean;
+  isCropping: boolean;
+  lockAspectRatio: boolean;
+  canGroup: boolean;
+  canUngroup: boolean;
+  sampleStrokeColor: string;
+  sampleStrokeSize: number;
+}
+
 export interface EngineCallbacks {
   onPageChanged: (currentIndex: number, totalPages: number) => void;
   onHistoryChanged: (canUndo: boolean, canRedo: boolean) => void;
-  onSelectionChanged: (hasSelection: boolean) => void;
-  onImageSelectionChanged: (
-    selectedImage: ImageObject | null,
-    isCropping: boolean,
-    lockAspectRatio: boolean
+  onSelectionStateChanged: (state: SelectionSummary) => void;
+  onClipboardChanged: (hasInternalClipboard: boolean) => void;
+  onLongPressContextMenu: (
+    clientX: number,
+    clientY: number,
+    logicalPt: { x: number; y: number }
   ) => void;
+  onShapeSnapped?: (shapeLabel: string) => void;
   onZoomChanged: (zoom: number) => void;
   onCanvasPointerDown?: () => void;
   onStateDirty?: () => void;
 }
 
-
-interface SelectionBounds {
-  minX: number;
-  minY: number;
-  maxX: number;
-  maxY: number;
+interface SelectionBox {
+  cx: number;
+  cy: number;
+  width: number;
+  height: number;
+  rotation: number;
 }
 
-type ImageHandleType = 'move' | 'rotate' | 'tl' | 'tr' | 'br' | 'bl';
+type HandleType = 'move' | 'rotate' | 'tl' | 'tr' | 'br' | 'bl';
 
-interface ImageTransformState {
-  handle: ImageHandleType;
+interface TransformSession {
+  handle: HandleType;
   startPointer: { x: number; y: number };
-  initialImg: ImageObject;
+  initialBox: SelectionBox;
   fixedWorldCorner: { x: number; y: number };
+  initialStrokes: Map<
+    string,
+    { points: StrokePoint[]; size: number; shape?: GeometricShape }
+  >;
+  initialImages: Map<string, ImageObject>;
 }
+
+interface ClipboardPayload {
+  strokes: Stroke[];
+  images: ImageObject[];
+  bounds: BoundingBox;
+  pasteCount: number;
+}
+
+interface SnappedShapeSession {
+  kind: RecognizedShapeKind;
+  label: string;
+  preSnapPoints: StrokePoint[];
+  preSnapIsStylus: boolean;
+  baseShape: GeometricShape;
+  anchorOrigin: { x: number; y: number };
+  anchorCenter: { x: number; y: number };
+  initialRadius: number;
+}
+
+const HOLD_SNAP_DELAY_MS = 400;
+const HOLD_SNAP_MOVE_TOLERANCE = 7;
+const VIEWPORT_OVERSCAN_PX = 320;
+const MAX_CANVAS_DIM = 4096;
+const MAX_CANVAS_AREA = 14_500_000;
+const TWO_FINGER_TAP_MAX_MS = 280;
+const TWO_FINGER_TAP_MAX_MOVE = 16;
+const TWO_FINGER_DOUBLE_TAP_WINDOW_MS = 360;
 
 export class CanvasEngine {
   private viewport: HTMLElement;
@@ -86,42 +432,62 @@ export class CanvasEngine {
 
   private baseWidth = 0;
   private baseHeight = 0;
+  private visX = 0;
+  private visY = 0;
+  private visW = 0;
+  private visH = 0;
   private renderDpr = 1;
+  private lastBakePanX = 0;
+  private lastBakePanY = 0;
+  private lastBakeZoom = 1;
+  private lastOverscanBakeTime = 0;
   private resolutionTimer: number | null = null;
+  private viewportRafId: number | null = null;
 
   private currentStroke: Stroke | null = null;
   private activePointerId: number | null = null;
 
-  // herramientas y grosores indep.
   public currentTool: ToolType = 'pen';
   public currentColor = '#111827';
   public penSize = 4;
   public highlighterSize = 24;
   public eraserSize = 26;
+  public eraserMode: EraserMode = 'stroke';
   public palmRejection = true;
+  public autoShapes = true;
 
-  // estado lazo y seleccion lazo
+  private eraserCursorPt: { x: number; y: number } | null = null;
+  private didEraseInGesture = false;
+
+  private holdSnapTimer: number | null = null;
+  private holdAnchorPoint: { x: number; y: number } | null = null;
+  private snappedShapeSession: SnappedShapeSession | null = null;
+
   private lassoPoints: { x: number; y: number }[] = [];
   private selectedStrokeIds = new Set<string>();
-  private selectionBounds: SelectionBounds | null = null;
-  private isDraggingSelection = false;
-  private dragLastLogical: { x: number; y: number } | null = null;
-  private didDragMove = false;
+  private selectionBox: SelectionBox | null = null;
+  private transformSession: TransformSession | null = null;
+  private transformRafId: number | null = null;
+  private pendingTransformPt: { x: number; y: number } | null = null;
+  private didTransformMove = false;
+  private batchFormatSnapTaken = false;
 
-  // estado seleccion y transformacion imagenes
-  private selectedImageId: string | null = null;
+  private selectedImageIds = new Set<string>();
   private isCroppingImage = false;
   public lockImageAspectRatio = false;
-  private imageTransformState: ImageTransformState | null = null;
-  private didImageTransformMove = false;
 
-  // estado gotero
+  private clipboard: ClipboardPayload | null = null;
   private eyedropperCallback: ((hex: string) => void) | null = null;
 
-  // estado zoom y visual
   private activeTouches = new Map<number, { x: number; y: number }>();
   private touchDownPos: { x: number; y: number } | null = null;
   private touchMoved = false;
+  private longPressTimer: number | null = null;
+  private longPressTriggered = false;
+  private twoFingerTapCandidate = false;
+  private twoFingerDownTime = 0;
+  private twoFingerStartPositions = new Map<number, { x: number; y: number }>();
+  private lastTwoFingerTapTime = 0;
   private zoom = 1;
   private panX = 0;
   private panY = 0;
@@ -190,80 +556,130 @@ export class CanvasEngine {
     return this.currentPageIndex;
   }
 
-  public exportNotebookState(): SavedNotebookState {
-  return {
-    pages: this.pages.map((p) => ({
-      id: p.id,
-      template: p.template,
-      backgroundColor: p.backgroundColor,
-      pdfBackground: p.pdfBackground ? { ...p.pdfBackground } : undefined,
-      images: p.images.map((im) => ({
-        ...im,
-        crop: { ...im.crop },
-      })),
-      strokes: p.strokes.map((s) => ({
-        ...s,
-        bbox: s.bbox ? { ...s.bbox } : undefined,
-        points: s.points.map((pt) => ({ ...pt })),
-      })),
-    })),
-    currentPageIndex: this.currentPageIndex,
-    toolState: {
-      currentTool: this.currentTool,
-      currentColor: this.currentColor,
-      penSize: this.penSize,
-      highlighterSize: this.highlighterSize,
-      eraserSize: this.eraserSize,
-      palmRejection: this.palmRejection,
-      lockImageAspectRatio: this.lockImageAspectRatio,
-    },
-    updatedAt: Date.now(),
-  };
-}
-
-public importNotebookState(saved: SavedNotebookState): void {
-  if (!saved.pages || saved.pages.length === 0) return;
-
-  this.pages = saved.pages.map((p) => ({
-    id: p.id || createId(),
-    template: p.template || 'blank',
-    backgroundColor: p.backgroundColor || '#FFFFFF',
-    pdfBackground: p.pdfBackground ? { ...p.pdfBackground } : undefined,
-    images: (p.images || []).map((im) => ({
-      ...im,
-      crop: im.crop ? { ...im.crop } : { sx: 0, sy: 0, sw: 1, sh: 1 },
-    })),
-    strokes: (p.strokes || []).map((s) => ({
-      ...s,
-      bbox: s.bbox ? { ...s.bbox } : computeStrokeBBox(s.points || []),
-      points: (s.points || []).map((pt) => ({ ...pt })),
-    })),
-    undoStack: [],
-    redoStack: [],
-  }));
-
-  this.currentPageIndex = Math.max(
-    0,
-    Math.min(saved.currentPageIndex ?? 0, this.pages.length - 1)
-  );
-
-  if (saved.toolState) {
-    this.currentTool = saved.toolState.currentTool ?? 'pen';
-    this.currentColor = saved.toolState.currentColor ?? '#111827';
-    this.penSize = saved.toolState.penSize ?? 4;
-    this.highlighterSize = saved.toolState.highlighterSize ?? 24;
-    this.eraserSize = saved.toolState.eraserSize ?? 26;
-    this.palmRejection = saved.toolState.palmRejection ?? true;
-    this.lockImageAspectRatio = saved.toolState.lockImageAspectRatio ?? false;
+  public hasInternalClipboard(): boolean {
+    return this.clipboard !== null;
   }
 
-  this.clearSelection();
-  this.clearImageSelection();
-  this.redrawStaticLayer();
-  this.redrawActiveLayer();
-  this.notifyAllState();
-}
+  public hasAnyContent(): boolean {
+    if (this.pages.length > 1) return true;
+    const p = this.pages[0];
+    if (!p) return false;
+    return p.strokes.length > 0 || p.images.length > 0 || Boolean(p.pdfBackground);
+  }
 
+  public exportNotebookState(): SavedNotebookState {
+    return {
+      pages: this.pages.map((p) => ({
+        id: p.id,
+        template: p.template,
+        backgroundColor: p.backgroundColor,
+        pdfBackground: p.pdfBackground ? { ...p.pdfBackground } : undefined,
+        images: p.images.map((im) => ({
+          ...im,
+          crop: { ...im.crop },
+        })),
+        strokes: p.strokes.map((s) => ({
+          ...s,
+          bbox: s.bbox ? { ...s.bbox } : undefined,
+          shape: cloneShape(s.shape),
+          points: s.points.map((pt) => ({ ...pt })),
+        })),
+      })),
+      currentPageIndex: this.currentPageIndex,
+      toolState: {
+        currentTool: this.currentTool,
+        currentColor: this.currentColor,
+        penSize: this.penSize,
+        highlighterSize: this.highlighterSize,
+        eraserSize: this.eraserSize,
+        eraserMode: this.eraserMode,
+        palmRejection: this.palmRejection,
+        lockImageAspectRatio: this.lockImageAspectRatio,
+      },
+      updatedAt: Date.now(),
+    };
+  }
+
+  private deserializePages(savedPages: SavedNotebookState['pages'], regenIds = false): PageData[] {
+    return savedPages.map((p) => {
+      const groupRemap = new Map<string, string>();
+      const mapGroup = (oldGid?: string): string | undefined => {
+        if (!oldGid) return undefined;
+        if (!regenIds) return oldGid;
+        if (!groupRemap.has(oldGid)) groupRemap.set(oldGid, createId());
+        return groupRemap.get(oldGid);
+      };
+
+      return {
+        id: regenIds ? createId() : p.id || createId(),
+        template: p.template || 'blank',
+        backgroundColor: p.backgroundColor || '#FFFFFF',
+        pdfBackground: p.pdfBackground ? { ...p.pdfBackground } : undefined,
+        images: (p.images || []).map((im) => ({
+          ...im,
+          id: regenIds ? createId() : im.id,
+          groupId: mapGroup(im.groupId),
+          crop: im.crop ? { ...im.crop } : { sx: 0, sy: 0, sw: 1, sh: 1 },
+        })),
+        strokes: (p.strokes || []).map((s) => {
+          const shape = cloneShape(s.shape);
+          const points =
+            s.points && s.points.length > 0
+              ? s.points.map((pt) => ({ ...pt }))
+              : shape
+                ? getShapeControlPoints(shape)
+                : [];
+          return {
+            ...s,
+            id: regenIds ? createId() : s.id,
+            groupId: mapGroup(s.groupId),
+            shape,
+            points,
+            bbox: s.bbox
+              ? { ...s.bbox }
+              : computeStrokeBBox(points, Math.max(8, (s.size || 4) / 2), shape),
+          };
+        }),
+        undoStack: [],
+        redoStack: [],
+      };
+    });
+  }
+
+  public importNotebookState(saved: SavedNotebookState): void {
+    if (!saved.pages || saved.pages.length === 0) return;
+
+    this.pages = this.deserializePages(saved.pages, false);
+
+    this.currentPageIndex = Math.max(
+      0,
+      Math.min(saved.currentPageIndex ?? 0, this.pages.length - 1)
+    );
+
+    if (saved.toolState) {
+      this.currentTool = saved.toolState.currentTool ?? 'pen';
+      this.currentColor = saved.toolState.currentColor ?? '#111827';
+      this.penSize = saved.toolState.penSize ?? 4;
+      this.highlighterSize = saved.toolState.highlighterSize ?? 24;
+      this.eraserSize = saved.toolState.eraserSize ?? 26;
+      this.eraserMode = saved.toolState.eraserMode ?? 'stroke';
+      this.palmRejection = saved.toolState.palmRejection ?? true;
+      this.lockImageAspectRatio = saved.toolState.lockImageAspectRatio ?? false;
+    }
+
+    this.clearSelection();
+    this.redrawStaticLayer();
+    this.redrawActiveLayer();
+    this.notifyAllState();
+  }
+
+  public appendNotebookState(saved: SavedNotebookState): void {
+    if (!saved.pages || saved.pages.length === 0) return;
+    const appendedPages = this.deserializePages(saved.pages, true);
+    const firstNewIdx = this.pages.length;
+    this.pages.push(...appendedPages);
+    this.goToPage(firstNewIdx);
+  }
 
   public addPage(pdfBackground?: PdfBackgroundRef): void {
     const current = this.getCurrentPage();
@@ -276,15 +692,69 @@ public importNotebookState(saved: SavedNotebookState): void {
     this.goToPage(this.currentPageIndex + 1);
   }
 
+  public duplicatePage(index: number): void {
+    if (index < 0 || index >= this.pages.length) return;
+    const source = this.pages[index];
+    const cloned = this.deserializePages(
+      [
+        {
+          id: source.id,
+          template: source.template,
+          backgroundColor: source.backgroundColor,
+          pdfBackground: source.pdfBackground,
+          images: source.images,
+          strokes: source.strokes,
+        },
+      ],
+      true
+    )[0];
+
+    this.pages.splice(index + 1, 0, cloned);
+    this.goToPage(index + 1);
+  }
+
+  public movePage(fromIndex: number, toIndex: number): void {
+    if (
+      fromIndex < 0 ||
+      fromIndex >= this.pages.length ||
+      toIndex < 0 ||
+      toIndex >= this.pages.length ||
+      fromIndex === toIndex
+    ) {
+      return;
+    }
+
+    const activePageId = this.getCurrentPage().id;
+    const [moved] = this.pages.splice(fromIndex, 1);
+    this.pages.splice(toIndex, 0, moved);
+    const nextActiveIdx = this.pages.findIndex((p) => p.id === activePageId);
+    this.currentPageIndex = nextActiveIdx >= 0 ? nextActiveIdx : 0;
+
+    this.redrawStaticLayer();
+    this.redrawActiveLayer();
+    this.notifyAllState();
+  }
+
   public goToPage(index: number): void {
     if (index < 0 || index >= this.pages.length) return;
     this.clearSelection();
-    this.clearImageSelection();
     this.currentPageIndex = index;
     this.redrawStaticLayer();
     this.notifyAllState();
   }
 
+  public resetToSingleBlankPage(): void {
+    this.pushUndoSnapshot();
+    this.clearSelection();
+    const blankPage = this.createEmptyPage('blank', '#FFFFFF');
+    this.pages = [blankPage];
+    this.currentPageIndex = 0;
+    this.redrawStaticLayer();
+    this.callbacks.onPageChanged(0, 1);
+    this.notifyHistory();
+  }
+
+  
   public deletePage(index: number): void {
     if (this.pages.length <= 1) {
       const page = this.getCurrentPage();
@@ -293,7 +763,6 @@ public importNotebookState(saved: SavedNotebookState): void {
       page.images = [];
       page.pdfBackground = undefined;
       this.clearSelection();
-      this.clearImageSelection();
       this.redrawStaticLayer();
       this.notifyAllState();
       return;
@@ -303,7 +772,6 @@ public importNotebookState(saved: SavedNotebookState): void {
       this.currentPageIndex = this.pages.length - 1;
     }
     this.clearSelection();
-    this.clearImageSelection();
     this.redrawStaticLayer();
     this.notifyAllState();
   }
@@ -317,49 +785,52 @@ public importNotebookState(saved: SavedNotebookState): void {
     this.callbacks.onPageChanged(this.currentPageIndex, this.pages.length);
   }
 
-  // insercion imagenes y PDFs
-  public insertImageAsset(assetId: string): void {
-  const asset = this.assetManager.getImageAsset(assetId);
-  if (!asset) return;
+  public insertImageAsset(assetId: string, centerPt?: { x: number; y: number }): void {
+    const asset = this.assetManager.getImageAsset(assetId);
+    if (!asset) return;
 
-  this.pushUndoSnapshot();
-  const aspect = asset.naturalWidth / asset.naturalHeight;
-  const maxW = 460;
-  const maxH = 580;
-  const scale = Math.min(maxW / asset.naturalWidth, maxH / asset.naturalHeight, 1);
-  let width = asset.naturalWidth * scale;
-  let height = asset.naturalHeight * scale;
+    this.pushUndoSnapshot();
+    const aspect = asset.naturalWidth / Math.max(1, asset.naturalHeight);
+    const maxW = 460;
+    const maxH = 580;
+    const scale = Math.min(maxW / asset.naturalWidth, maxH / asset.naturalHeight, 1);
+    let width = asset.naturalWidth * scale;
+    let height = asset.naturalHeight * scale;
 
-  if (width < 80) {
-    width = 80;
-    height = width / aspect;
+    if (width < 80) {
+      width = 80;
+      height = width / aspect;
+    }
+    if (height < 80) {
+      height = 80;
+      width = height * aspect;
+    }
+
+    const cx = centerPt ? centerPt.x : PAGE_WIDTH / 2;
+    const cy = centerPt ? centerPt.y : PAGE_HEIGHT / 2;
+    const x = Math.max(0, Math.min(PAGE_WIDTH - width, Math.round(cx - width / 2)));
+    const y = Math.max(0, Math.min(PAGE_HEIGHT - height, Math.round(cy - height / 2)));
+
+    const newImg: ImageObject = {
+      id: createId(),
+      assetId,
+      x,
+      y,
+      width: Math.round(width),
+      height: Math.round(height),
+      rotation: 0,
+      crop: { sx: 0, sy: 0, sw: 1, sh: 1 },
+    };
+
+    const page = this.getCurrentPage();
+    page.images.push(newImg);
+    this.setSelection([], [newImg.id]);
+    this.redrawStaticLayer();
+    this.notifyAllState();
   }
-  if (height < 80) {
-    height = 80;
-    width = height * aspect;
-  }
 
-  const newImg: ImageObject = {
-    id: createId(),
-    assetId,
-    x: Math.round((PAGE_WIDTH - width) / 2),
-    y: Math.round((PAGE_HEIGHT - height) / 2),
-    width: Math.round(width),
-    height: Math.round(height),
-    rotation: 0,
-    crop: { sx: 0, sy: 0, sw: 1, sh: 1 },
-  };
-
-  const page = this.getCurrentPage();
-  page.images.push(newImg);
-  this.clearSelection();
-  this.selectImage(newImg.id);
-  this.redrawStaticLayer();
-  this.notifyAllState();
-  }
-
-
-  public applyPdfPageToCurrent(pdfId: string, pageNumber: number): void {
+  public async applyPdfPageToCurrent(pdfId: string, pageNumber: number): Promise<void> {
+    await this.assetManager.bakePdfPages(pdfId, [pageNumber]);
     this.pushUndoSnapshot();
     const page = this.getCurrentPage();
     page.pdfBackground = { pdfId, pageNumber };
@@ -367,7 +838,7 @@ public importNotebookState(saved: SavedNotebookState): void {
     this.notifyAllState();
   }
 
-    public async insertPdfPages(
+  public async insertPdfPages(
     pdfId: string,
     pageNumbers: number[],
     mode: 'overwrite' | 'append',
@@ -401,58 +872,208 @@ public importNotebookState(saved: SavedNotebookState): void {
     }
   }
 
-
-  // seleccion, rotacion y recorte de imagenes
-  public getSelectedImage(): ImageObject | null {
-    if (!this.selectedImageId) return null;
-    return this.getCurrentPage().images.find((im) => im.id === this.selectedImageId) || null;
-  }
-
-  public selectImage(imageId: string): void {
-    this.selectedImageId = imageId;
-    this.isCroppingImage = false;
-    this.redrawActiveLayer();
-    this.callbacks.onImageSelectionChanged(
-      this.getSelectedImage(),
-      false,
-      this.lockImageAspectRatio
-    );
-  }
-
-  public clearImageSelection(): void {
-    if (!this.selectedImageId && !this.isCroppingImage) return;
-    this.selectedImageId = null;
-    this.isCroppingImage = false;
-    this.imageTransformState = null;
-    this.redrawActiveLayer();
-    this.callbacks.onImageSelectionChanged(null, false, this.lockImageAspectRatio);
-  }
-
-  public toggleImageCropMode(): void {
-    const img = this.getSelectedImage();
-    if (!img) return;
-    this.isCroppingImage = !this.isCroppingImage;
-    this.redrawActiveLayer();
-    this.callbacks.onImageSelectionChanged(
-      img,
-      this.isCroppingImage,
-      this.lockImageAspectRatio
-    );
+  private getSingleSelectedImage(): ImageObject | null {
+    if (this.selectedStrokeIds.size > 0 || this.selectedImageIds.size !== 1) return null;
+    const onlyId = Array.from(this.selectedImageIds)[0];
+    return this.getCurrentPage().images.find((im) => im.id === onlyId) || null;
   }
 
   private getImageNaturalAspect(img: ImageObject): number {
-  const asset = this.assetManager.getImageAsset(img.assetId);
-  if (!asset || asset.naturalHeight === 0 || img.crop.sh === 0) {
-    return img.width / Math.max(1, img.height);
+    const asset = this.assetManager.getImageAsset(img.assetId);
+    if (!asset || asset.naturalHeight === 0 || img.crop.sh === 0) {
+      return img.width / Math.max(1, img.height);
+    }
+    return (asset.naturalWidth * img.crop.sw) / (asset.naturalHeight * img.crop.sh);
   }
-  return (asset.naturalWidth * img.crop.sw) / (asset.naturalHeight * img.crop.sh);
-}
+
+  private setSelection(strokeIds: Iterable<string>, imageIds: Iterable<string>): void {
+    const page = this.getCurrentPage();
+    const sSet = new Set<string>(strokeIds);
+    const iSet = new Set<string>(imageIds);
+
+    const groupIds = new Set<string>();
+    for (const s of page.strokes) {
+      if (sSet.has(s.id) && s.groupId) groupIds.add(s.groupId);
+    }
+    for (const im of page.images) {
+      if (iSet.has(im.id) && im.groupId) groupIds.add(im.groupId);
+    }
+
+    if (groupIds.size > 0) {
+      for (const s of page.strokes) {
+        if (s.groupId && groupIds.has(s.groupId)) sSet.add(s.id);
+      }
+      for (const im of page.images) {
+        if (im.groupId && groupIds.has(im.groupId)) iSet.add(im.id);
+      }
+    }
+
+    this.selectedStrokeIds = sSet;
+    this.selectedImageIds = iSet;
+    this.isCroppingImage = false;
+    this.batchFormatSnapTaken = false;
+    this.recomputeSelectionBox();
+    this.redrawActiveLayer();
+    this.notifySelectionState();
+  }
+
+  private cancelPendingTransformFrame(): void {
+    if (this.transformRafId !== null) {
+      window.cancelAnimationFrame(this.transformRafId);
+      this.transformRafId = null;
+    }
+    this.pendingTransformPt = null;
+  }
+
+  public clearSelection(): void {
+    const hadAny =
+      this.selectedStrokeIds.size > 0 ||
+      this.selectedImageIds.size > 0 ||
+      this.lassoPoints.length > 0;
+    const wasTransforming = this.transformSession !== null;
+    this.cancelPendingTransformFrame();
+    this.selectedStrokeIds.clear();
+    this.selectedImageIds.clear();
+    this.selectionBox = null;
+    this.lassoPoints = [];
+    this.isCroppingImage = false;
+    this.transformSession = null;
+    this.batchFormatSnapTaken = false;
+    if (wasTransforming) {
+      this.redrawStaticLayer();
+    }
+    if (hadAny) {
+      this.redrawActiveLayer();
+    }
+    this.notifySelectionState();
+  }
+
+  private recomputeSelectionBox(): void {
+    const page = this.getCurrentPage();
+    if (this.selectedStrokeIds.size === 0 && this.selectedImageIds.size === 0) {
+      this.selectionBox = null;
+      return;
+    }
+
+    const singleImg = this.getSingleSelectedImage();
+    if (singleImg) {
+      this.selectionBox = {
+        cx: singleImg.x + singleImg.width / 2,
+        cy: singleImg.y + singleImg.height / 2,
+        width: singleImg.width,
+        height: singleImg.height,
+        rotation: singleImg.rotation,
+      };
+      return;
+    }
+
+    let minX = Infinity,
+      minY = Infinity,
+      maxX = -Infinity,
+      maxY = -Infinity;
+
+    for (const s of page.strokes) {
+      if (!this.selectedStrokeIds.has(s.id)) continue;
+      const sb = computeStrokeBBox(s.points, s.size / 2, s.shape);
+      if (sb.minX < minX) minX = sb.minX;
+      if (sb.minY < minY) minY = sb.minY;
+      if (sb.maxX > maxX) maxX = sb.maxX;
+      if (sb.maxY > maxY) maxY = sb.maxY;
+    }
+
+    for (const im of page.images) {
+      if (!this.selectedImageIds.has(im.id)) continue;
+      const cx = im.x + im.width / 2;
+      const cy = im.y + im.height / 2;
+      const hw = im.width / 2;
+      const hh = im.height / 2;
+      const corners = [
+        rotatePoint(cx - hw, cy - hh, cx, cy, im.rotation),
+        rotatePoint(cx + hw, cy - hh, cx, cy, im.rotation),
+        rotatePoint(cx + hw, cy + hh, cx, cy, im.rotation),
+        rotatePoint(cx - hw, cy + hh, cx, cy, im.rotation),
+      ];
+      for (const c of corners) {
+        if (c.x < minX) minX = c.x;
+        if (c.y < minY) minY = c.y;
+        if (c.x > maxX) maxX = c.x;
+        if (c.y > maxY) maxY = c.y;
+      }
+    }
+
+    const pad = 14;
+    const bx1 = Math.max(0, minX - pad);
+    const by1 = Math.max(0, minY - pad);
+    const bx2 = Math.min(PAGE_WIDTH, maxX + pad);
+    const by2 = Math.min(PAGE_HEIGHT, maxY + pad);
+
+    this.selectionBox = {
+      cx: (bx1 + bx2) / 2,
+      cy: (by1 + by2) / 2,
+      width: Math.max(32, bx2 - bx1),
+      height: Math.max(32, by2 - by1),
+      rotation: 0,
+    };
+  }
+
+  private notifySelectionState(): void {
+    const page = this.getCurrentPage();
+    const strokeCount = this.selectedStrokeIds.size;
+    const imageCount = this.selectedImageIds.size;
+    const total = strokeCount + imageCount;
+
+    const distinctGroups = new Set<string>();
+    let ungroupedCount = 0;
+    let sampleColor = this.currentColor;
+    let sampleSize = this.penSize;
+    let gotSampleStroke = false;
+
+    for (const s of page.strokes) {
+      if (!this.selectedStrokeIds.has(s.id)) continue;
+      if (s.groupId) distinctGroups.add(s.groupId);
+      else ungroupedCount++;
+      if (!gotSampleStroke) {
+        sampleColor = s.color;
+        sampleSize = Math.round(s.size);
+        gotSampleStroke = true;
+      }
+    }
+
+    for (const im of page.images) {
+      if (!this.selectedImageIds.has(im.id)) continue;
+      if (im.groupId) distinctGroups.add(im.groupId);
+      else ungroupedCount++;
+    }
+
+    const canGroup =
+      total >= 2 && !(distinctGroups.size === 1 && ungroupedCount === 0);
+    const canUngroup = distinctGroups.size > 0;
+
+    this.callbacks.onSelectionStateChanged({
+      hasSelection: total > 0,
+      strokeCount,
+      imageCount,
+      isSingleImage: strokeCount === 0 && imageCount === 1,
+      isCropping: this.isCroppingImage,
+      lockAspectRatio: this.lockImageAspectRatio,
+      canGroup,
+      canUngroup,
+      sampleStrokeColor: sampleColor,
+      sampleStrokeSize: sampleSize,
+    });
+  }
+
+  public toggleImageCropMode(): void {
+    if (!this.getSingleSelectedImage()) return;
+    this.isCroppingImage = !this.isCroppingImage;
+    this.redrawActiveLayer();
+    this.notifySelectionState();
+  }
 
   public toggleImageAspectLock(): void {
     this.lockImageAspectRatio = !this.lockImageAspectRatio;
-    const img = this.getSelectedImage();
+    const img = this.getSingleSelectedImage();
 
-    // proporcion fija restaura de inmediato la proporcion de la imagen real
     if (this.lockImageAspectRatio && img && !this.isCroppingImage) {
       const trueAspect = this.getImageNaturalAspect(img);
       const currentAspect = img.width / Math.max(1, img.height);
@@ -463,41 +1084,337 @@ public importNotebookState(saved: SavedNotebookState): void {
         img.height = img.width / trueAspect;
         img.x = cx - img.width / 2;
         img.y = cy - img.height / 2;
+        this.recomputeSelectionBox();
         this.redrawStaticLayer();
         this.redrawActiveLayer();
         this.notifyAllState();
       }
     }
 
-    this.callbacks.onImageSelectionChanged(
-      img,
-      this.isCroppingImage,
-      this.lockImageAspectRatio
-    );
+    this.notifySelectionState();
   }
 
+  public updateSelectedStrokesFormat(opts: { color?: string; size?: number }): void {
+    if (this.selectedStrokeIds.size === 0) return;
+    if (!this.batchFormatSnapTaken) {
+      this.pushUndoSnapshot();
+      this.batchFormatSnapTaken = true;
+    }
 
+    const page = this.getCurrentPage();
+    for (const s of page.strokes) {
+      if (!this.selectedStrokeIds.has(s.id)) continue;
+      if (opts.color !== undefined) s.color = opts.color;
+      if (opts.size !== undefined) {
+        s.size = opts.size;
+        s.bbox = computeStrokeBBox(s.points, Math.max(8, s.size / 2), s.shape);
+      }
+    }
 
-  public deleteSelectedImage(): void {
-    if (!this.selectedImageId) return;
+    this.recomputeSelectionBox();
+    this.redrawStaticLayer();
+    this.redrawActiveLayer();
+    this.notifySelectionState();
+    this.callbacks.onStateDirty?.();
+  }
+
+  public groupSelection(): void {
+    const total = this.selectedStrokeIds.size + this.selectedImageIds.size;
+    if (total < 2) return;
+
+    this.pushUndoSnapshot();
+    const newGroupId = createId();
+    const page = this.getCurrentPage();
+
+    for (const s of page.strokes) {
+      if (this.selectedStrokeIds.has(s.id)) s.groupId = newGroupId;
+    }
+    for (const im of page.images) {
+      if (this.selectedImageIds.has(im.id)) im.groupId = newGroupId;
+    }
+
+    this.notifySelectionState();
+    this.notifyHistory();
+  }
+
+  public ungroupSelection(): void {
+    if (this.selectedStrokeIds.size + this.selectedImageIds.size === 0) return;
+
     this.pushUndoSnapshot();
     const page = this.getCurrentPage();
-    page.images = page.images.filter((im) => im.id !== this.selectedImageId);
-    this.clearImageSelection();
+
+    for (const s of page.strokes) {
+      if (this.selectedStrokeIds.has(s.id)) s.groupId = undefined;
+    }
+    for (const im of page.images) {
+      if (this.selectedImageIds.has(im.id)) im.groupId = undefined;
+    }
+
+    this.notifySelectionState();
+    this.notifyHistory();
+  }
+
+  public deleteSelection(): void {
+    if (this.selectedStrokeIds.size === 0 && this.selectedImageIds.size === 0) return;
+    this.pushUndoSnapshot();
+    const page = this.getCurrentPage();
+    page.strokes = page.strokes.filter((s) => !this.selectedStrokeIds.has(s.id));
+    page.images = page.images.filter((im) => !this.selectedImageIds.has(im.id));
+    this.clearSelection();
     this.redrawStaticLayer();
     this.notifyAllState();
   }
 
-  private getImageLocalPoint(
-    img: ImageObject,
+  public copySelection(): boolean {
+    if (this.selectedStrokeIds.size === 0 && this.selectedImageIds.size === 0) return false;
+    const page = this.getCurrentPage();
+
+    const copiedStrokes = page.strokes
+      .filter((s) => this.selectedStrokeIds.has(s.id))
+      .map((s) => ({
+        ...s,
+        bbox: s.bbox ? { ...s.bbox } : undefined,
+        shape: cloneShape(s.shape),
+        points: s.points.map((p) => ({ ...p })),
+      }));
+
+    const copiedImages = page.images
+      .filter((im) => this.selectedImageIds.has(im.id))
+      .map((im) => ({
+        ...im,
+        crop: { ...im.crop },
+      }));
+
+    let minX = Infinity,
+      minY = Infinity,
+      maxX = -Infinity,
+      maxY = -Infinity;
+
+    for (const s of copiedStrokes) {
+      const sb = computeStrokeBBox(s.points, 0, s.shape);
+      if (sb.minX < minX) minX = sb.minX;
+      if (sb.minY < minY) minY = sb.minY;
+      if (sb.maxX > maxX) maxX = sb.maxX;
+      if (sb.maxY > maxY) maxY = sb.maxY;
+    }
+    for (const im of copiedImages) {
+      const cx = im.x + im.width / 2;
+      const cy = im.y + im.height / 2;
+      const corners = [
+        rotatePoint(im.x, im.y, cx, cy, im.rotation),
+        rotatePoint(im.x + im.width, im.y, cx, cy, im.rotation),
+        rotatePoint(im.x + im.width, im.y + im.height, cx, cy, im.rotation),
+        rotatePoint(im.x, im.y + im.height, cx, cy, im.rotation),
+      ];
+      for (const c of corners) {
+        if (c.x < minX) minX = c.x;
+        if (c.y < minY) minY = c.y;
+        if (c.x > maxX) maxX = c.x;
+        if (c.y > maxY) maxY = c.y;
+      }
+    }
+
+    this.clipboard = {
+      strokes: copiedStrokes,
+      images: copiedImages,
+      bounds: { minX, minY, maxX, maxY },
+      pasteCount: 0,
+    };
+
+    this.callbacks.onClipboardChanged(true);
+    return true;
+  }
+
+  public cutSelection(): boolean {
+    if (!this.copySelection()) return false;
+    this.deleteSelection();
+    return true;
+  }
+
+  public getVisibleViewportCenterLogical(): { x: number; y: number } {
+    const vpRect = this.viewport.getBoundingClientRect();
+    const clientX = vpRect.left + vpRect.width / 2;
+    const clientY = vpRect.top + vpRect.height / 2;
+    const pt = this.toLogicalPoint(clientX, clientY, 0.5);
+    return { x: pt.x, y: pt.y };
+  }
+
+  private translateShape(shape: GeometricShape, dx: number, dy: number): GeometricShape {
+    if (shape.kind === 'line') {
+      return {
+        kind: 'line',
+        x1: shape.x1 + dx,
+        y1: shape.y1 + dy,
+        x2: shape.x2 + dx,
+        y2: shape.y2 + dy,
+      };
+    }
+    if (shape.kind === 'polygon') {
+      return {
+        kind: 'polygon',
+        vertices: shape.vertices.map((v) => ({ x: v.x + dx, y: v.y + dy })),
+      };
+    }
+    return {
+      ...shape,
+      cx: shape.cx + dx,
+      cy: shape.cy + dy,
+    };
+  }
+
+  public pasteInternalClipboard(targetLogical?: { x: number; y: number }): boolean {
+    if (!this.clipboard) return false;
+
+    this.pushUndoSnapshot();
+    const page = this.getCurrentPage();
+    const { bounds } = this.clipboard;
+    const srcCx = (bounds.minX + bounds.maxX) / 2;
+    const srcCy = (bounds.minY + bounds.maxY) / 2;
+    const bw = bounds.maxX - bounds.minX;
+    const bh = bounds.maxY - bounds.minY;
+
+    let destCx: number;
+    let destCy: number;
+
+    if (targetLogical) {
+      destCx = targetLogical.x;
+      destCy = targetLogical.y;
+    } else {
+      const vpCenter = this.getVisibleViewportCenterLogical();
+      this.clipboard.pasteCount++;
+      const cascade = (this.clipboard.pasteCount - 1) * 26;
+      destCx = vpCenter.x + cascade;
+      destCy = vpCenter.y + cascade;
+    }
+
+    const halfW = bw / 2;
+    const halfH = bh / 2;
+    destCx = Math.max(halfW, Math.min(PAGE_WIDTH - halfW, destCx));
+    destCy = Math.max(halfH, Math.min(PAGE_HEIGHT - halfH, destCy));
+
+    const dx = destCx - srcCx;
+    const dy = destCy - srcCy;
+
+    const groupRemap = new Map<string, string>();
+    const mapGroup = (oldGid?: string): string | undefined => {
+      if (!oldGid) return undefined;
+      if (!groupRemap.has(oldGid)) groupRemap.set(oldGid, createId());
+      return groupRemap.get(oldGid);
+    };
+
+    const newStrokeIds: string[] = [];
+    for (const s of this.clipboard.strokes) {
+      const nid = createId();
+      const shiftedShape = s.shape ? this.translateShape(s.shape, dx, dy) : undefined;
+      const shiftedPts = shiftedShape
+        ? getShapeControlPoints(shiftedShape)
+        : s.points.map((p) => ({
+            x: p.x + dx,
+            y: p.y + dy,
+            pressure: p.pressure,
+          }));
+      page.strokes.push({
+        ...s,
+        id: nid,
+        groupId: mapGroup(s.groupId),
+        shape: shiftedShape,
+        points: shiftedPts,
+        bbox: computeStrokeBBox(shiftedPts, Math.max(8, s.size / 2), shiftedShape),
+      });
+      newStrokeIds.push(nid);
+    }
+
+    const newImageIds: string[] = [];
+    for (const im of this.clipboard.images) {
+      const nid = createId();
+      page.images.push({
+        ...im,
+        id: nid,
+        groupId: mapGroup(im.groupId),
+        x: im.x + dx,
+        y: im.y + dy,
+        crop: { ...im.crop },
+      });
+      newImageIds.push(nid);
+    }
+
+    this.setSelection(newStrokeIds, newImageIds);
+    this.redrawStaticLayer();
+    this.notifyAllState();
+    return true;
+  }
+
+  public async pasteExternalImageBlob(
+    blob: Blob,
+    targetLogical?: { x: number; y: number }
+  ): Promise<boolean> {
+    try {
+      const asset = await this.assetManager.addImageBlob(blob, 'Imagen pegada');
+      this.pushUndoSnapshot();
+
+      const vpRect = this.viewport.getBoundingClientRect();
+      const wrapRect = this.wrapper.getBoundingClientRect();
+      const visibleLogicalW =
+        wrapRect.width > 0
+          ? Math.min(PAGE_WIDTH, (vpRect.width / wrapRect.width) * PAGE_WIDTH)
+          : PAGE_WIDTH;
+      const visibleLogicalH =
+        wrapRect.height > 0
+          ? Math.min(PAGE_HEIGHT, (vpRect.height / wrapRect.height) * PAGE_HEIGHT)
+          : PAGE_HEIGHT;
+
+      const maxW = Math.max(90, Math.min(500, visibleLogicalW * 0.56));
+      const maxH = Math.max(90, Math.min(620, visibleLogicalH * 0.56));
+
+      const aspect = asset.naturalWidth / Math.max(1, asset.naturalHeight);
+      const scale = Math.min(maxW / asset.naturalWidth, maxH / asset.naturalHeight, 1);
+      let width = asset.naturalWidth * scale;
+      let height = asset.naturalHeight * scale;
+
+      if (width < 72) {
+        width = 72;
+        height = width / aspect;
+      }
+      if (height < 72) {
+        height = 72;
+        width = height * aspect;
+      }
+
+      const center = targetLogical ?? this.getVisibleViewportCenterLogical();
+      const x = Math.max(0, Math.min(PAGE_WIDTH - width, Math.round(center.x - width / 2)));
+      const y = Math.max(0, Math.min(PAGE_HEIGHT - height, Math.round(center.y - height / 2)));
+
+      const newImg: ImageObject = {
+        id: createId(),
+        assetId: asset.id,
+        x,
+        y,
+        width: Math.round(width),
+        height: Math.round(height),
+        rotation: 0,
+        crop: { sx: 0, sy: 0, sw: 1, sh: 1 },
+      };
+
+      const page = this.getCurrentPage();
+      page.images.push(newImg);
+      this.setSelection([], [newImg.id]);
+      this.redrawStaticLayer();
+      this.notifyAllState();
+      return true;
+    } catch (err) {
+      console.error('Error pegando imagen externa:', err);
+      return false;
+    }
+  }
+
+  private getBoxLocalPoint(
+    box: SelectionBox,
     pt: { x: number; y: number }
   ): { lx: number; ly: number } {
-    const cx = img.x + img.width / 2;
-    const cy = img.y + img.height / 2;
-    const dx = pt.x - cx;
-    const dy = pt.y - cy;
-    const cos = Math.cos(-img.rotation);
-    const sin = Math.sin(-img.rotation);
+    const dx = pt.x - box.cx;
+    const dy = pt.y - box.cy;
+    const cos = Math.cos(-box.rotation);
+    const sin = Math.sin(-box.rotation);
     return {
       lx: dx * cos - dy * sin,
       ly: dx * sin + dy * cos,
@@ -519,28 +1436,25 @@ public importNotebookState(saved: SavedNotebookState): void {
     };
   }
 
-  private hitTestImageHandle(
-    img: ImageObject,
-    pt: { x: number; y: number }
-  ): ImageHandleType | null {
-    const { lx, ly } = this.getImageLocalPoint(img, pt);
-    const hw = img.width / 2;
-    const hh = img.height / 2;
+  private hitTestSelectionHandle(pt: { x: number; y: number }): HandleType | null {
+    const box = this.selectionBox;
+    if (!box) return null;
+
+    const { lx, ly } = this.getBoxLocalPoint(box, pt);
+    const hw = box.width / 2;
+    const hh = box.height / 2;
     const hitR = 26 / this.zoom;
 
-    // punto de rotación arriba del borde superior (fuera de modo recorte)
     if (!this.isCroppingImage) {
       const rotY = -hh - 36 / this.zoom;
       if (Math.hypot(lx, ly - rotY) <= hitR) return 'rotate';
     }
 
-    // 4 esquinas
     if (Math.hypot(lx - -hw, ly - -hh) <= hitR) return 'tl';
     if (Math.hypot(lx - hw, ly - -hh) <= hitR) return 'tr';
     if (Math.hypot(lx - hw, ly - hh) <= hitR) return 'br';
     if (Math.hypot(lx - -hw, ly - hh) <= hitR) return 'bl';
 
-    // interior imagen
     if (Math.abs(lx) <= hw && Math.abs(ly) <= hh) return 'move';
 
     return null;
@@ -550,7 +1464,14 @@ public importNotebookState(saved: SavedNotebookState): void {
     const images = this.getCurrentPage().images;
     for (let i = images.length - 1; i >= 0; i--) {
       const img = images[i];
-      const { lx, ly } = this.getImageLocalPoint(img, pt);
+      const cx = img.x + img.width / 2;
+      const cy = img.y + img.height / 2;
+      const dx = pt.x - cx;
+      const dy = pt.y - cy;
+      const cos = Math.cos(-img.rotation);
+      const sin = Math.sin(-img.rotation);
+      const lx = dx * cos - dy * sin;
+      const ly = dx * sin + dy * cos;
       if (Math.abs(lx) <= img.width / 2 && Math.abs(ly) <= img.height / 2) {
         return img;
       }
@@ -558,15 +1479,55 @@ public importNotebookState(saved: SavedNotebookState): void {
     return null;
   }
 
-  private beginImageTransform(
-    img: ImageObject,
-    handle: ImageHandleType,
-    pt: { x: number; y: number }
-  ): void {
-    const cx = img.x + img.width / 2;
-    const cy = img.y + img.height / 2;
-    const hw = img.width / 2;
-    const hh = img.height / 2;
+  private isPointNearStroke(
+    stroke: Stroke,
+    pt: { x: number; y: number },
+    tol: number
+  ): boolean {
+    if (stroke.shape) {
+      return isPointNearShape(stroke.shape, pt, tol);
+    }
+    if (stroke.points.length === 0) return false;
+    if (stroke.points.length === 1) {
+      return Math.hypot(pt.x - stroke.points[0].x, pt.y - stroke.points[0].y) <= tol;
+    }
+    for (let k = 0; k < stroke.points.length - 1; k++) {
+      const p1 = stroke.points[k];
+      const p2 = stroke.points[k + 1];
+      if (distToSegment(pt.x, pt.y, p1.x, p1.y, p2.x, p2.y) <= tol) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private findTopStrokeAt(pt: { x: number; y: number }): Stroke | null {
+    const strokes = this.getCurrentPage().strokes;
+    for (let i = strokes.length - 1; i >= 0; i--) {
+      const s = strokes[i];
+      const tol = Math.max(14, s.size * 0.75);
+      const bb = s.bbox || computeStrokeBBox(s.points, tol, s.shape);
+      if (
+        pt.x < bb.minX - tol ||
+        pt.x > bb.maxX + tol ||
+        pt.y < bb.minY - tol ||
+        pt.y > bb.maxY + tol
+      ) {
+        continue;
+      }
+      if (this.isPointNearStroke(s, pt, tol)) {
+        return s;
+      }
+    }
+    return null;
+  }
+
+  private beginTransform(handle: HandleType, pt: { x: number; y: number }): void {
+    const box = this.selectionBox;
+    if (!box) return;
+
+    const hw = box.width / 2;
+    const hh = box.height / 2;
 
     let oppLocal = { x: 0, y: 0 };
     if (handle === 'tl') oppLocal = { x: hw, y: hh };
@@ -574,51 +1535,212 @@ public importNotebookState(saved: SavedNotebookState): void {
     else if (handle === 'br') oppLocal = { x: -hw, y: -hh };
     else if (handle === 'bl') oppLocal = { x: hw, y: -hh };
 
+    const page = this.getCurrentPage();
+    const initialStrokes = new Map<
+      string,
+      { points: StrokePoint[]; size: number; shape?: GeometricShape }
+    >();
+    for (const s of page.strokes) {
+      if (this.selectedStrokeIds.has(s.id)) {
+        initialStrokes.set(s.id, {
+          points: s.points.map((p) => ({ ...p })),
+          size: s.size,
+          shape: cloneShape(s.shape),
+        });
+      }
+    }
+
+    const initialImages = new Map<string, ImageObject>();
+    for (const im of page.images) {
+      if (this.selectedImageIds.has(im.id)) {
+        initialImages.set(im.id, { ...im, crop: { ...im.crop } });
+      }
+    }
+
     this.pushUndoSnapshot();
-    this.didImageTransformMove = false;
-    this.imageTransformState = {
+    this.didTransformMove = false;
+    this.cancelPendingTransformFrame();
+    this.transformSession = {
       handle,
       startPointer: { x: pt.x, y: pt.y },
-      initialImg: { ...img, crop: { ...img.crop } },
-      fixedWorldCorner: this.localToWorld(cx, cy, img.rotation, oppLocal.x, oppLocal.y),
+      initialBox: { ...box },
+      fixedWorldCorner: this.localToWorld(
+        box.cx,
+        box.cy,
+        box.rotation,
+        oppLocal.x,
+        oppLocal.y
+      ),
+      initialStrokes,
+      initialImages,
     };
+
+    this.redrawStaticLayer();
+    this.redrawActiveLayer();
   }
 
-  private updateImageTransform(pt: { x: number; y: number }): void {
-    const st = this.imageTransformState;
-    if (!st) return;
-    const img = this.getSelectedImage();
-    if (!img) return;
+  private scheduleTransformFrame(pt: { x: number; y: number }): void {
+    this.pendingTransformPt = pt;
+    if (this.transformRafId !== null) return;
+    this.transformRafId = window.requestAnimationFrame(() => {
+      this.transformRafId = null;
+      const nextPt = this.pendingTransformPt;
+      this.pendingTransformPt = null;
+      if (nextPt && this.transformSession) {
+        this.applyTransformStep(nextPt);
+      }
+    });
+  }
 
-    const init = st.initialImg;
-    this.didImageTransformMove = true;
+  private finishTransformSession(): void {
+    const finalPt = this.pendingTransformPt;
+    this.cancelPendingTransformFrame();
+    if (finalPt && this.transformSession) {
+      this.applyTransformStep(finalPt);
+    }
+    if (!this.didTransformMove) {
+      this.getCurrentPage().undoStack.pop();
+    }
+    this.transformSession = null;
+    this.redrawStaticLayer();
+    this.redrawActiveLayer();
+    this.notifyHistory();
+  }
+
+  private applyTransformStep(pt: { x: number; y: number }): void {
+    const st = this.transformSession;
+    if (!st || !this.selectionBox) return;
+
+    const initBox = st.initialBox;
+    const page = this.getCurrentPage();
+    this.didTransformMove = true;
 
     if (st.handle === 'move') {
       const dx = pt.x - st.startPointer.x;
       const dy = pt.y - st.startPointer.y;
-      img.x = init.x + dx;
-      img.y = init.y + dy;
+
+      this.selectionBox.cx = initBox.cx + dx;
+      this.selectionBox.cy = initBox.cy + dy;
+
+      for (const s of page.strokes) {
+        const initS = st.initialStrokes.get(s.id);
+        if (!initS) continue;
+        if (initS.shape) {
+          s.shape = this.translateShape(initS.shape, dx, dy);
+          s.points = getShapeControlPoints(s.shape);
+        } else {
+          for (let i = 0; i < s.points.length; i++) {
+            s.points[i].x = initS.points[i].x + dx;
+            s.points[i].y = initS.points[i].y + dy;
+          }
+        }
+        s.bbox = computeStrokeBBox(s.points, Math.max(8, s.size / 2), s.shape);
+      }
+
+      for (const im of page.images) {
+        const initIm = st.initialImages.get(im.id);
+        if (!initIm) continue;
+        im.x = initIm.x + dx;
+        im.y = initIm.y + dy;
+      }
     } else if (st.handle === 'rotate') {
-      const cx = init.x + init.width / 2;
-      const cy = init.y + init.height / 2;
-      img.rotation = Math.atan2(pt.y - cy, pt.x - cx) + Math.PI / 2;
+      const startAngle = Math.atan2(
+        st.startPointer.y - initBox.cy,
+        st.startPointer.x - initBox.cx
+      );
+      const curAngle = Math.atan2(pt.y - initBox.cy, pt.x - initBox.cx);
+      const deltaAngle = curAngle - startAngle;
+
+      this.selectionBox.rotation = initBox.rotation + deltaAngle;
+
+      for (const s of page.strokes) {
+        const initS = st.initialStrokes.get(s.id);
+        if (!initS) continue;
+        if (initS.shape) {
+          if (initS.shape.kind === 'line') {
+            const p1 = rotatePoint(
+              initS.shape.x1,
+              initS.shape.y1,
+              initBox.cx,
+              initBox.cy,
+              deltaAngle
+            );
+            const p2 = rotatePoint(
+              initS.shape.x2,
+              initS.shape.y2,
+              initBox.cx,
+              initBox.cy,
+              deltaAngle
+            );
+            s.shape = { kind: 'line', x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y };
+          } else if (initS.shape.kind === 'polygon') {
+            s.shape = {
+              kind: 'polygon',
+              vertices: initS.shape.vertices.map((v) =>
+                rotatePoint(v.x, v.y, initBox.cx, initBox.cy, deltaAngle)
+              ),
+            };
+          } else {
+            const nc = rotatePoint(
+              initS.shape.cx,
+              initS.shape.cy,
+              initBox.cx,
+              initBox.cy,
+              deltaAngle
+            );
+            s.shape = {
+              ...initS.shape,
+              cx: nc.x,
+              cy: nc.y,
+              rotation: initS.shape.rotation + deltaAngle,
+            };
+          }
+          s.points = getShapeControlPoints(s.shape);
+        } else {
+          for (let i = 0; i < s.points.length; i++) {
+            const rp = rotatePoint(
+              initS.points[i].x,
+              initS.points[i].y,
+              initBox.cx,
+              initBox.cy,
+              deltaAngle
+            );
+            s.points[i].x = rp.x;
+            s.points[i].y = rp.y;
+          }
+        }
+        s.bbox = computeStrokeBBox(s.points, Math.max(8, s.size / 2), s.shape);
+      }
+
+      for (const im of page.images) {
+        const initIm = st.initialImages.get(im.id);
+        if (!initIm) continue;
+        const icx = initIm.x + initIm.width / 2;
+        const icy = initIm.y + initIm.height / 2;
+        const rCenter = rotatePoint(icx, icy, initBox.cx, initBox.cy, deltaAngle);
+        im.x = rCenter.x - initIm.width / 2;
+        im.y = rCenter.y - initIm.height / 2;
+        im.rotation = initIm.rotation + deltaAngle;
+      }
     } else {
-      // recorte desde esquina manteniendo anclada la esquina opuesta
       const fx = st.fixedWorldCorner.x;
       const fy = st.fixedWorldCorner.y;
       const dx = pt.x - fx;
       const dy = pt.y - fy;
-      const cos = Math.cos(-init.rotation);
-      const sin = Math.sin(-init.rotation);
-      const localX = dx * cos - dy * sin;
-      const localY = dx * sin + dy * cos;
+      const cosNeg = Math.cos(-initBox.rotation);
+      const sinNeg = Math.sin(-initBox.rotation);
+      const cosPos = Math.cos(initBox.rotation);
+      const sinPos = Math.sin(initBox.rotation);
+      const localX = dx * cosNeg - dy * sinNeg;
+      const localY = dx * sinNeg + dy * cosNeg;
 
       const minDim = 36;
       let newW = Math.max(minDim, Math.abs(localX));
       let newH = Math.max(minDim, Math.abs(localY));
 
-      if (!this.isCroppingImage && this.lockImageAspectRatio) {
-        const aspect = this.getImageNaturalAspect(img);
+      const singleImg = this.getSingleSelectedImage();
+      if (singleImg && !this.isCroppingImage && this.lockImageAspectRatio) {
+        const aspect = this.getImageNaturalAspect(singleImg);
         if (newW / aspect >= newH) {
           newW = Math.max(minDim, minDim * aspect, newW);
           newH = newW / aspect;
@@ -628,6 +1750,8 @@ public importNotebookState(saved: SavedNotebookState): void {
         }
       }
 
+      const scaleX = newW / Math.max(1, initBox.width);
+      const scaleY = newH / Math.max(1, initBox.height);
 
       const signX = st.handle === 'tr' || st.handle === 'br' ? 1 : -1;
       const signY = st.handle === 'bl' || st.handle === 'br' ? 1 : -1;
@@ -635,45 +1759,120 @@ public importNotebookState(saved: SavedNotebookState): void {
       const newCxWorld = this.localToWorld(
         fx,
         fy,
-        init.rotation,
+        initBox.rotation,
         (signX * newW) / 2,
         (signY * newH) / 2
       );
 
-      img.width = newW;
-      img.height = newH;
-      img.x = newCxWorld.x - newW / 2;
-      img.y = newCxWorld.y - newH / 2;
+      this.selectionBox.cx = newCxWorld.x;
+      this.selectionBox.cy = newCxWorld.y;
+      this.selectionBox.width = newW;
+      this.selectionBox.height = newH;
 
-      if (this.isCroppingImage) {
-        // recorte no destructivo (proporcional al desplazamiento esquina)
-        const ratioW = Math.min(1, newW / init.width);
-        const ratioH = Math.min(1, newH / init.height);
-        const nextSw = Math.max(0.08, Math.min(1, init.crop.sw * ratioW));
-        const nextSh = Math.max(0.08, Math.min(1, init.crop.sh * ratioH));
+      const mapScaledPt = (px: number, py: number): { x: number; y: number } => {
+        const ux = (px - fx) * cosNeg - (py - fy) * sinNeg;
+        const uy = (px - fx) * sinNeg + (py - fy) * cosNeg;
+        const sux = ux * scaleX;
+        const suy = uy * scaleY;
+        return {
+          x: fx + sux * cosPos - suy * sinPos,
+          y: fy + sux * sinPos + suy * cosPos,
+        };
+      };
 
-        if (st.handle === 'tl' || st.handle === 'bl') {
-          img.crop.sx = Math.max(0, init.crop.sx + (init.crop.sw - nextSw));
+      const sizeScale = Math.sqrt(scaleX * scaleY);
+      for (const s of page.strokes) {
+        const initS = st.initialStrokes.get(s.id);
+        if (!initS) continue;
+
+        if (initS.shape) {
+          if (initS.shape.kind === 'line') {
+            const p1 = mapScaledPt(initS.shape.x1, initS.shape.y1);
+            const p2 = mapScaledPt(initS.shape.x2, initS.shape.y2);
+            s.shape = { kind: 'line', x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y };
+          } else if (initS.shape.kind === 'polygon') {
+            s.shape = {
+              kind: 'polygon',
+              vertices: initS.shape.vertices.map((v) => mapScaledPt(v.x, v.y)),
+            };
+          } else {
+            const nc = mapScaledPt(initS.shape.cx, initS.shape.cy);
+            const relRot = initS.shape.rotation - initBox.rotation;
+            const cR = Math.cos(relRot);
+            const sR = Math.sin(relRot);
+            const a11 = scaleX * initS.shape.rx * cR;
+            const a12 = -scaleX * initS.shape.ry * sR;
+            const a21 = scaleY * initS.shape.rx * sR;
+            const a22 = scaleY * initS.shape.ry * cR;
+            const b11 = a11 * a11 + a12 * a12;
+            const b22 = a21 * a21 + a22 * a22;
+            const b12 = a11 * a21 + a12 * a22;
+            const trace = b11 + b22;
+            const disc = Math.hypot(b11 - b22, 2 * b12);
+            s.shape = {
+              kind: 'ellipse',
+              cx: nc.x,
+              cy: nc.y,
+              rx: Math.sqrt((trace + disc) / 2),
+              ry: Math.sqrt(Math.max(1, (trace - disc) / 2)),
+              rotation: initBox.rotation + 0.5 * Math.atan2(2 * b12, b11 - b22),
+            };
+          }
+          s.points = getShapeControlPoints(s.shape);
         } else {
-          img.crop.sx = init.crop.sx;
+          for (let i = 0; i < s.points.length; i++) {
+            const sp = mapScaledPt(initS.points[i].x, initS.points[i].y);
+            s.points[i].x = sp.x;
+            s.points[i].y = sp.y;
+          }
         }
 
-        if (st.handle === 'tl' || st.handle === 'tr') {
-          img.crop.sy = Math.max(0, init.crop.sy + (init.crop.sh - nextSh));
-        } else {
-          img.crop.sy = init.crop.sy;
-        }
+        s.size = Math.max(1, Math.min(80, initS.size * sizeScale));
+        s.bbox = computeStrokeBBox(s.points, Math.max(8, s.size / 2), s.shape);
+      }
 
-        img.crop.sw = Math.min(1 - img.crop.sx, nextSw);
-        img.crop.sh = Math.min(1 - img.crop.sy, nextSh);
+      for (const im of page.images) {
+        const initIm = st.initialImages.get(im.id);
+        if (!initIm) continue;
+
+        if (singleImg && im.id === singleImg.id && this.isCroppingImage) {
+          im.width = newW;
+          im.height = newH;
+          im.x = newCxWorld.x - newW / 2;
+          im.y = newCxWorld.y - newH / 2;
+
+          const ratioW = Math.min(1, newW / initIm.width);
+          const ratioH = Math.min(1, newH / initIm.height);
+          const nextSw = Math.max(0.08, Math.min(1, initIm.crop.sw * ratioW));
+          const nextSh = Math.max(0.08, Math.min(1, initIm.crop.sh * ratioH));
+
+          if (st.handle === 'tl' || st.handle === 'bl') {
+            im.crop.sx = Math.max(0, initIm.crop.sx + (initIm.crop.sw - nextSw));
+          } else {
+            im.crop.sx = initIm.crop.sx;
+          }
+
+          if (st.handle === 'tl' || st.handle === 'tr') {
+            im.crop.sy = Math.max(0, initIm.crop.sy + (initIm.crop.sh - nextSh));
+          } else {
+            im.crop.sy = initIm.crop.sy;
+          }
+
+          im.crop.sw = Math.min(1 - im.crop.sx, nextSw);
+          im.crop.sh = Math.min(1 - im.crop.sy, nextSh);
+        } else {
+          const icx1 = mapScaledPt(initIm.x + initIm.width / 2, initIm.y + initIm.height / 2);
+          im.width = Math.max(20, initIm.width * scaleX);
+          im.height = Math.max(20, initIm.height * scaleY);
+          im.x = icx1.x - im.width / 2;
+          im.y = icx1.y - im.height / 2;
+        }
       }
     }
 
-    this.redrawStaticLayer();
     this.redrawActiveLayer();
   }
 
-  // config herramientas
   public getActiveToolSize(): number {
     if (this.currentTool === 'pen') return this.penSize;
     if (this.currentTool === 'highlighter') return this.highlighterSize;
@@ -693,65 +1892,236 @@ public importNotebookState(saved: SavedNotebookState): void {
   }
 
   public resize(): void {
-    const availW = this.viewport.clientWidth - 36;
-    const availH = this.viewport.clientHeight - 135;
+    const isCompactMobile = this.viewport.clientWidth < 600;
+    const isShortLandscape = this.viewport.clientHeight < 520;
+    const padX = isCompactMobile ? 16 : 36;
+    const padY = isShortLandscape ? 78 : isCompactMobile ? 104 : 135;
+
+    const availW = this.viewport.clientWidth - padX;
+    const availH = this.viewport.clientHeight - padY;
 
     const ratio = PAGE_WIDTH / PAGE_HEIGHT;
-    let width = Math.max(240, availW);
+    let width = Math.max(220, availW);
     let height = width / ratio;
 
-    if (height > Math.max(300, availH)) {
-      height = Math.max(300, availH);
+    if (height > Math.max(260, availH)) {
+      height = Math.max(260, availH);
       width = height * ratio;
     }
 
     this.baseWidth = Math.floor(width);
     this.baseHeight = Math.floor(height);
 
-    this.wrapper.style.width = `${this.baseWidth}px`;
-    this.wrapper.style.height = `${this.baseHeight}px`;
-
     this.updateCanvasBackingStore();
+  }
+
+  private computeVisibleZoomedRect(
+    zoomedW: number,
+    zoomedH: number
+  ): { visX: number; visY: number; visW: number; visH: number } {
+    const vpW = this.viewport.clientWidth;
+    const vpH = this.viewport.clientHeight;
+    if (vpW <= 0 || vpH <= 0) {
+      return { visX: 0, visY: 0, visW: zoomedW, visH: zoomedH };
+    }
+
+    const wrapLeft = vpW / 2 + this.panX - zoomedW / 2;
+    const wrapTop = vpH / 2 + this.panY - zoomedH / 2;
+
+    const rawLeft = -wrapLeft - VIEWPORT_OVERSCAN_PX;
+    const rawTop = -wrapTop - VIEWPORT_OVERSCAN_PX;
+    const rawRight = vpW - wrapLeft + VIEWPORT_OVERSCAN_PX;
+    const rawBottom = vpH - wrapTop + VIEWPORT_OVERSCAN_PX;
+
+    const visX = Math.max(0, Math.min(zoomedW - 1, Math.floor(rawLeft)));
+    const visY = Math.max(0, Math.min(zoomedH - 1, Math.floor(rawTop)));
+    const visRight = Math.max(visX + 1, Math.min(zoomedW, Math.ceil(rawRight)));
+    const visBottom = Math.max(visY + 1, Math.min(zoomedH, Math.ceil(rawBottom)));
+
+    return {
+      visX,
+      visY,
+      visW: visRight - visX,
+      visH: visBottom - visY,
+    };
   }
 
   private updateCanvasBackingStore(): void {
     if (this.baseWidth === 0 || this.baseHeight === 0) return;
 
+    this.clampPan();
+
+    const zoomedW = Math.max(1, Math.round(this.baseWidth * this.zoom));
+    const zoomedH = Math.max(1, Math.round(this.baseHeight * this.zoom));
+
+    this.wrapper.style.width = `${zoomedW}px`;
+    this.wrapper.style.height = `${zoomedH}px`;
+    this.zoomStage.style.transform = `translate3d(${this.panX}px, ${this.panY}px, 0)`;
+
+    const { visX, visY, visW, visH } = this.computeVisibleZoomedRect(zoomedW, zoomedH);
+    this.visX = visX;
+    this.visY = visY;
+    this.visW = visW;
+    this.visH = visH;
+
     const deviceDpr = window.devicePixelRatio || 1;
-    const zoomBoost = Math.max(1, Math.min(this.zoom, 2.5));
-    const maxBufferDim = 3200;
-    const rawDpr = deviceDpr * zoomBoost;
-    const maxAllowedDpr = Math.min(
-      maxBufferDim / this.baseWidth,
-      maxBufferDim / this.baseHeight
-    );
-    this.renderDpr = Math.min(rawDpr, maxAllowedDpr);
+    const maxDimDpr = Math.min(MAX_CANVAS_DIM / visW, MAX_CANVAS_DIM / visH);
+    const maxAreaDpr = Math.sqrt(MAX_CANVAS_AREA / (visW * visH));
+    this.renderDpr = Math.min(deviceDpr, maxDimDpr, maxAreaDpr);
 
-    const backingW = Math.floor(this.baseWidth * this.renderDpr);
-    const backingH = Math.floor(this.baseHeight * this.renderDpr);
+    const backingW = Math.max(1, Math.round(visW * this.renderDpr));
+    const backingH = Math.max(1, Math.round(visH * this.renderDpr));
 
-    for (const canvas of [this.staticCanvas, this.activeCanvas]) {
-      canvas.width = backingW;
-      canvas.height = backingH;
-      const ctx = canvas.getContext('2d')!;
-      ctx.setTransform(this.renderDpr, 0, 0, this.renderDpr, 0, 0);
+    for (const [canvas, ctx] of [
+      [this.staticCanvas, this.staticCtx],
+      [this.activeCanvas, this.activeCtx],
+    ] as const) {
+      canvas.style.left = `${visX}px`;
+      canvas.style.top = `${visY}px`;
+      canvas.style.width = `${visW}px`;
+      canvas.style.height = `${visH}px`;
+
+      if (canvas.width !== backingW || canvas.height !== backingH) {
+        canvas.width = backingW;
+        canvas.height = backingH;
+      }
+
+      ctx.setTransform(
+        this.renderDpr,
+        0,
+        0,
+        this.renderDpr,
+        -visX * this.renderDpr,
+        -visY * this.renderDpr
+      );
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
     }
+
+    this.lastBakePanX = this.panX;
+    this.lastBakePanY = this.panY;
+    this.lastBakeZoom = this.zoom;
+    this.lastOverscanBakeTime = performance.now();
 
     this.redrawStaticLayer();
     this.redrawActiveLayer();
   }
 
-  private scheduleSharpRedraw(): void {
+  private scheduleSharpRedraw(delayMs = 90): void {
     if (this.resolutionTimer !== null) {
       window.clearTimeout(this.resolutionTimer);
     }
     this.resolutionTimer = window.setTimeout(() => {
       this.resolutionTimer = null;
       this.updateCanvasBackingStore();
-    }, 140);
+    }, delayMs);
   }
 
-  // zoom y movimiento vision
+  private cancelLongPressTimer(): void {
+    if (this.longPressTimer !== null) {
+      window.clearTimeout(this.longPressTimer);
+      this.longPressTimer = null;
+    }
+  }
+
+  private cancelHoldSnapTimer(): void {
+    if (this.holdSnapTimer !== null) {
+      window.clearTimeout(this.holdSnapTimer);
+      this.holdSnapTimer = null;
+    }
+  }
+
+  private scheduleHoldSnap(): void {
+    this.cancelHoldSnapTimer();
+    if (!this.autoShapes || !this.currentStroke) return;
+    if (this.currentTool !== 'pen' && this.currentTool !== 'highlighter') return;
+
+    this.holdSnapTimer = window.setTimeout(() => {
+      this.holdSnapTimer = null;
+      this.triggerHoldSnap();
+    }, HOLD_SNAP_DELAY_MS);
+  }
+
+  private triggerHoldSnap(): void {
+    if (!this.autoShapes || !this.currentStroke || this.snappedShapeSession) return;
+    if (this.currentTool !== 'pen' && this.currentTool !== 'highlighter') return;
+
+    const recognized = recognizeGeometricShape(this.currentStroke.points);
+    if (!recognized) return;
+
+    const preSnapPoints = this.currentStroke.points.map((p) => ({ ...p }));
+    const preSnapIsStylus = this.currentStroke.isStylus;
+
+    this.currentStroke.shape = recognized.shape;
+    this.currentStroke.points = recognized.controlPoints;
+    this.currentStroke.isStylus = false;
+
+    const bb = computeShapeBBox(recognized.shape, 0);
+    const center = { x: (bb.minX + bb.maxX) / 2, y: (bb.minY + bb.maxY) / 2 };
+    const anchorPt =
+      this.holdAnchorPoint ??
+      recognized.controlPoints[recognized.controlPoints.length - 1] ??
+      center;
+    const initialRadius = Math.max(12, Math.hypot(anchorPt.x - center.x, anchorPt.y - center.y));
+    const anchorOrigin =
+      recognized.shape.kind === 'line'
+        ? { x: recognized.shape.x1, y: recognized.shape.y1 }
+        : center;
+
+    this.snappedShapeSession = {
+      kind: recognized.kind,
+      label: recognized.label,
+      preSnapPoints,
+      preSnapIsStylus,
+      baseShape: cloneShape(recognized.shape)!,
+      anchorOrigin,
+      anchorCenter: center,
+      initialRadius,
+    };
+
+    this.redrawActiveLayer();
+    this.callbacks.onShapeSnapped?.(recognized.label);
+  }
+
+  private updateSnappedShapeDrag(pt: StrokePoint): void {
+    const snap = this.snappedShapeSession;
+    if (!snap || !this.currentStroke) return;
+
+    let nextShape: GeometricShape;
+    if (snap.baseShape.kind === 'line') {
+      const nextEnd = snapLineEndpoint(snap.anchorOrigin, pt);
+      nextShape = {
+        kind: 'line',
+        x1: snap.anchorOrigin.x,
+        y1: snap.anchorOrigin.y,
+        x2: nextEnd.x,
+        y2: nextEnd.y,
+      };
+    } else {
+      const curRadius = Math.hypot(pt.x - snap.anchorCenter.x, pt.y - snap.anchorCenter.y);
+      const scale = Math.max(0.25, Math.min(4.0, curRadius / snap.initialRadius));
+      if (snap.baseShape.kind === 'polygon') {
+        nextShape = {
+          kind: 'polygon',
+          vertices: snap.baseShape.vertices.map((v) => ({
+            x: snap.anchorCenter.x + (v.x - snap.anchorCenter.x) * scale,
+            y: snap.anchorCenter.y + (v.y - snap.anchorCenter.y) * scale,
+          })),
+        };
+      } else {
+        nextShape = {
+          ...snap.baseShape,
+          rx: snap.baseShape.rx * scale,
+          ry: snap.baseShape.ry * scale,
+        };
+      }
+    }
+
+    this.currentStroke.shape = nextShape;
+    this.currentStroke.points = getShapeControlPoints(nextShape);
+    this.redrawActiveLayer();
+  }
+
   private clampPan(): void {
     const maxPanX = this.baseWidth * this.zoom * 0.75;
     const maxPanY = this.baseHeight * this.zoom * 0.75;
@@ -759,31 +2129,72 @@ public importNotebookState(saved: SavedNotebookState): void {
     this.panY = Math.max(-maxPanY, Math.min(maxPanY, this.panY));
   }
 
-  private applyViewportTransform(): void {
+  private flushViewportTransform(): void {
     this.clampPan();
-    this.zoomStage.style.transform = `translate3d(${this.panX}px, ${this.panY}px, 0) scale(${this.zoom})`;
+    const liveScale = this.zoom / Math.max(0.01, this.lastBakeZoom);
+    if (Math.abs(liveScale - 1) < 0.0005) {
+      this.zoomStage.style.transform = `translate3d(${this.panX}px, ${this.panY}px, 0)`;
+    } else {
+      this.zoomStage.style.transform = `translate3d(${this.panX}px, ${this.panY}px, 0) scale(${liveScale})`;
+    }
     this.callbacks.onZoomChanged(this.zoom);
-    this.scheduleSharpRedraw();
+
+    const isActivelyPinching = this.activeTouches.size >= 2;
+    const isSameZoom = Math.abs(this.zoom - this.lastBakeZoom) < 0.001;
+    const exceededOverscan =
+      Math.abs(this.panX - this.lastBakePanX) > VIEWPORT_OVERSCAN_PX * 0.82 ||
+      Math.abs(this.panY - this.lastBakePanY) > VIEWPORT_OVERSCAN_PX * 0.82;
+
+    if (!isActivelyPinching && isSameZoom && exceededOverscan) {
+      const now = performance.now();
+      if (now - this.lastOverscanBakeTime >= 150) {
+        if (this.resolutionTimer !== null) {
+          window.clearTimeout(this.resolutionTimer);
+          this.resolutionTimer = null;
+        }
+        this.updateCanvasBackingStore();
+        return;
+      }
+    }
+
+    if (!isActivelyPinching) {
+      this.scheduleSharpRedraw(90);
+    }
+  }
+
+  private applyViewportTransform(): void {
+    if (this.viewportRafId !== null) return;
+    this.viewportRafId = window.requestAnimationFrame(() => {
+      this.viewportRafId = null;
+      this.flushViewportTransform();
+    });
   }
 
   public resetZoom(): void {
     this.zoom = 1;
     this.panX = 0;
     this.panY = 0;
-    this.applyViewportTransform();
+    if (this.viewportRafId !== null) {
+      window.cancelAnimationFrame(this.viewportRafId);
+      this.viewportRafId = null;
+    }
+    if (this.resolutionTimer !== null) {
+      window.clearTimeout(this.resolutionTimer);
+      this.resolutionTimer = null;
+    }
+    this.updateCanvasBackingStore();
+    this.callbacks.onZoomChanged(this.zoom);
   }
 
   private handleFingerTap(logicalPt: StrokePoint): void {
-    const selImg = this.getSelectedImage();
-    if (selImg && this.hitTestImageHandle(selImg, logicalPt)) {
+    if (this.selectionBox && this.hitTestSelectionHandle(logicalPt)) {
       return;
     }
     const hit = this.findTopImageAt(logicalPt);
     if (hit) {
+      this.setSelection([], [hit.id]);
+    } else if (this.selectionBox) {
       this.clearSelection();
-      this.selectImage(hit.id);
-    } else if (this.selectedImageId) {
-      this.clearImageSelection();
     }
   }
 
@@ -796,26 +2207,59 @@ public importNotebookState(saved: SavedNotebookState): void {
       if (this.activeTouches.size === 1) {
         this.touchDownPos = { x: e.clientX, y: e.clientY };
         this.touchMoved = false;
+        this.longPressTriggered = false;
+        this.twoFingerTapCandidate = false;
+        this.cancelLongPressTimer();
 
-        // si el usuario toca una esquina o el interior de una imagen ya seleccionada con 1 dedo
         if (this.palmRejection) {
           const pt = this.toLogicalPoint(e.clientX, e.clientY, 0.5);
-          const selImg = this.getSelectedImage();
-          if (selImg) {
-            const handle = this.hitTestImageHandle(selImg, pt);
+          if (this.selectionBox) {
+            const handle = this.hitTestSelectionHandle(pt);
             if (handle) {
               this.activePointerId = e.pointerId;
-              this.beginImageTransform(selImg, handle, pt);
+              this.beginTransform(handle, pt);
+              return;
             }
           }
+
+          const startX = e.clientX;
+          const startY = e.clientY;
+          this.longPressTimer = window.setTimeout(() => {
+            this.longPressTimer = null;
+            if (this.activeTouches.size === 1 && !this.touchMoved && !this.transformSession) {
+              this.longPressTriggered = true;
+              const logical = this.toLogicalPoint(startX, startY, 0.5);
+              this.callbacks.onLongPressContextMenu(startX, startY, {
+                x: logical.x,
+                y: logical.y,
+              });
+            }
+          }, 460);
         }
       } else if (this.activeTouches.size === 2) {
+        const wasTransforming = this.transformSession !== null;
+        this.cancelLongPressTimer();
+        this.cancelHoldSnapTimer();
+        this.cancelPendingTransformFrame();
+        this.snappedShapeSession = null;
+        this.holdAnchorPoint = null;
+        this.eraserCursorPt = null;
         this.currentStroke = null;
         this.activePointerId = null;
-        this.imageTransformState = null;
+        this.transformSession = null;
         this.touchDownPos = null;
         this.touchMoved = true;
+        if (wasTransforming) {
+          this.redrawStaticLayer();
+        }
         this.redrawActiveLayer();
+
+        this.twoFingerTapCandidate = true;
+        this.twoFingerDownTime = performance.now();
+        this.twoFingerStartPositions.clear();
+        for (const [id, pos] of this.activeTouches.entries()) {
+          this.twoFingerStartPositions.set(id, { x: pos.x, y: pos.y });
+        }
 
         const pts = Array.from(this.activeTouches.values());
         this.lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
@@ -823,6 +2267,8 @@ public importNotebookState(saved: SavedNotebookState): void {
           x: (pts[0].x + pts[1].x) / 2,
           y: (pts[0].y + pts[1].y) / 2,
         };
+      } else if (this.activeTouches.size > 2) {
+        this.twoFingerTapCandidate = false;
       }
     });
 
@@ -832,25 +2278,26 @@ public importNotebookState(saved: SavedNotebookState): void {
       const prev = this.activeTouches.get(e.pointerId)!;
       this.activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-      // transformando imagen con 1 dedo
       if (
         this.activeTouches.size === 1 &&
-        this.imageTransformState &&
+        this.transformSession &&
         e.pointerId === this.activePointerId
       ) {
         this.touchMoved = true;
-        this.updateImageTransform(this.toLogicalPoint(e.clientX, e.clientY, 0.5));
+        this.scheduleTransformFrame(this.toLogicalPoint(e.clientX, e.clientY, 0.5));
         return;
       }
 
-      // 1 dedo desplazar la vista 
       if (this.activeTouches.size === 1 && this.palmRejection) {
+        if (this.longPressTriggered) return;
+
         if (
           !this.touchMoved &&
           this.touchDownPos &&
-          Math.hypot(e.clientX - this.touchDownPos.x, e.clientY - this.touchDownPos.y) > 6
+          Math.hypot(e.clientX - this.touchDownPos.x, e.clientY - this.touchDownPos.y) > 8
         ) {
           this.touchMoved = true;
+          this.cancelLongPressTimer();
         }
 
         if (this.touchMoved) {
@@ -861,8 +2308,17 @@ public importNotebookState(saved: SavedNotebookState): void {
         return;
       }
 
-      // 2 dedos es zoom + desplazamiento
       if (this.activeTouches.size === 2) {
+        if (this.twoFingerTapCandidate) {
+          const startPos = this.twoFingerStartPositions.get(e.pointerId);
+          if (
+            startPos &&
+            Math.hypot(e.clientX - startPos.x, e.clientY - startPos.y) > TWO_FINGER_TAP_MAX_MOVE
+          ) {
+            this.twoFingerTapCandidate = false;
+          }
+        }
+
         const pts = Array.from(this.activeTouches.values());
         const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
         const mid = {
@@ -895,17 +2351,16 @@ public importNotebookState(saved: SavedNotebookState): void {
     const removeTouch = (e: PointerEvent) => {
       if (e.pointerType !== 'touch' || !this.activeTouches.has(e.pointerId)) return;
 
-      if (this.imageTransformState && e.pointerId === this.activePointerId) {
-        if (!this.didImageTransformMove) {
-          this.getCurrentPage().undoStack.pop();
-        }
-        this.imageTransformState = null;
+      this.cancelLongPressTimer();
+
+      if (this.transformSession && e.pointerId === this.activePointerId) {
         this.activePointerId = null;
-        this.notifyHistory();
+        this.finishTransformSession();
       } else if (
         this.activeTouches.size === 1 &&
         this.palmRejection &&
         !this.touchMoved &&
+        !this.longPressTriggered &&
         this.touchDownPos
       ) {
         const logicalPt = this.toLogicalPoint(e.clientX, e.clientY, 0.5);
@@ -918,9 +2373,26 @@ public importNotebookState(saved: SavedNotebookState): void {
         this.touchDownPos = null;
         this.touchMoved = true;
       } else if (this.activeTouches.size === 0) {
+        if (this.twoFingerTapCandidate) {
+          const now = performance.now();
+          if (now - this.twoFingerDownTime <= TWO_FINGER_TAP_MAX_MS) {
+            if (now - this.lastTwoFingerTapTime <= TWO_FINGER_DOUBLE_TAP_WINDOW_MS) {
+              this.lastTwoFingerTapTime = 0;
+              this.undo();
+            } else {
+              this.lastTwoFingerTapTime = now;
+            }
+          } else {
+            this.lastTwoFingerTapTime = 0;
+          }
+          this.twoFingerTapCandidate = false;
+        }
+
         this.touchDownPos = null;
         this.touchMoved = false;
+        this.longPressTriggered = false;
         this.lastPinchDist = 0;
+        this.scheduleSharpRedraw(16);
       }
     };
 
@@ -933,7 +2405,16 @@ public importNotebookState(saved: SavedNotebookState): void {
         e.preventDefault();
         if (e.ctrlKey) {
           const factor = e.deltaY < 0 ? 1.08 : 0.92;
-          this.zoom = Math.max(0.5, Math.min(4.0, this.zoom * factor));
+          const nextZoom = Math.max(0.5, Math.min(4.0, this.zoom * factor));
+          const effectiveScale = nextZoom / this.zoom;
+
+          const rect = this.viewport.getBoundingClientRect();
+          const originX = e.clientX - rect.left - rect.width / 2;
+          const originY = e.clientY - rect.top - rect.height / 2;
+
+          this.panX = originX - (originX - this.panX) * effectiveScale;
+          this.panY = originY - (originY - this.panY) * effectiveScale;
+          this.zoom = nextZoom;
         } else {
           this.panX -= e.deltaX;
           this.panY -= e.deltaY;
@@ -944,9 +2425,8 @@ public importNotebookState(saved: SavedNotebookState): void {
     );
   }
 
-  // dibujo, goma, lazo gotero
   private toLogicalPoint(clientX: number, clientY: number, pressure: number): StrokePoint {
-    const rect = this.activeCanvas.getBoundingClientRect();
+    const rect = this.wrapper.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) {
       return { x: 0, y: 0, pressure: 0.5 };
     }
@@ -962,7 +2442,7 @@ public importNotebookState(saved: SavedNotebookState): void {
   private isAllowedPointer(e: PointerEvent): boolean {
     if (this.activeTouches.size >= 2) return false;
     if (!this.palmRejection) return true;
-    return e.pointerType === 'pen' || e.pointerType === 'mouse';
+    return e.pointerType === 'pen' || e.pointerType === 'eraser' || e.pointerType === 'mouse';
   }
 
   private sampleColorAt(clientX: number, clientY: number): string {
@@ -999,55 +2479,47 @@ public importNotebookState(saved: SavedNotebookState): void {
       this.activeCanvas.setPointerCapture(e.pointerId);
       const pt = this.toLogicalPoint(e.clientX, e.clientY, e.pressure);
 
-      // si hay una imagen seleccionada comprueba si toca sus esquinas o su cuerpo
-      const selImg = this.getSelectedImage();
-      if (selImg) {
-        const handle = this.hitTestImageHandle(selImg, pt);
+      if (this.selectionBox) {
+        const handle = this.hitTestSelectionHandle(pt);
         if (handle) {
-          this.beginImageTransform(selImg, handle, pt);
+          this.beginTransform(handle, pt);
           return;
         }
-        this.clearImageSelection();
+        this.clearSelection();
       }
 
-      // en modo lazo también se permite seleccionar una imagen al tocarla
       if (this.currentTool === 'lasso') {
         const hitImg = this.findTopImageAt(pt);
         if (hitImg) {
-          this.clearSelection();
-          this.selectImage(hitImg.id);
-          this.beginImageTransform(hitImg, 'move', pt);
+          this.setSelection([], [hitImg.id]);
+          this.beginTransform('move', pt);
           return;
         }
 
-        if (
-          this.selectionBounds &&
-          pt.x >= this.selectionBounds.minX &&
-          pt.x <= this.selectionBounds.maxX &&
-          pt.y >= this.selectionBounds.minY &&
-          pt.y <= this.selectionBounds.maxY
-        ) {
-          this.isDraggingSelection = true;
-          this.dragLastLogical = { x: pt.x, y: pt.y };
-          this.didDragMove = false;
-          this.pushUndoSnapshot();
-        } else {
-          this.clearSelection();
-          this.lassoPoints = [{ x: pt.x, y: pt.y }];
-          this.redrawActiveLayer();
+        const hitStroke = this.findTopStrokeAt(pt);
+        if (hitStroke) {
+          this.setSelection([hitStroke.id], []);
+          this.beginTransform('move', pt);
+          return;
         }
-        return;
-      }
 
-      if (this.selectedStrokeIds.size > 0) {
-        this.clearSelection();
+        this.lassoPoints = [{ x: pt.x, y: pt.y }];
+        this.redrawActiveLayer();
+        return;
       }
 
       if (this.currentTool === 'eraser') {
         this.pushUndoSnapshot();
+        this.didEraseInGesture = false;
+        this.eraserCursorPt = { x: pt.x, y: pt.y };
         this.eraseAt(pt);
+        this.redrawActiveLayer();
         return;
       }
+
+      this.cancelHoldSnapTimer();
+      this.snappedShapeSession = null;
+      this.holdAnchorPoint = { x: pt.x, y: pt.y };
 
       this.currentStroke = {
         id: createId(),
@@ -1058,6 +2530,7 @@ public importNotebookState(saved: SavedNotebookState): void {
         points: [pt],
       };
 
+      this.scheduleHoldSnap();
       this.redrawActiveLayer();
     });
 
@@ -1069,63 +2542,59 @@ public importNotebookState(saved: SavedNotebookState): void {
           ? e.getCoalescedEvents()
           : [e];
 
-      if (this.imageTransformState) {
+      if (this.transformSession) {
         const lastEv = coalesced[coalesced.length - 1];
-        this.updateImageTransform(
+        this.scheduleTransformFrame(
           this.toLogicalPoint(lastEv.clientX, lastEv.clientY, lastEv.pressure)
         );
         return;
       }
 
       if (this.currentTool === 'lasso') {
-        const lastEv = coalesced[coalesced.length - 1];
-        const pt = this.toLogicalPoint(lastEv.clientX, lastEv.clientY, lastEv.pressure);
-
-        if (this.isDraggingSelection && this.dragLastLogical && this.selectionBounds) {
-          const dx = pt.x - this.dragLastLogical.x;
-          const dy = pt.y - this.dragLastLogical.y;
-          if (Math.abs(dx) > 0.1 || Math.abs(dy) > 0.1) {
-            this.didDragMove = true;
-            for (const stroke of this.getCurrentPage().strokes) {
-              if (this.selectedStrokeIds.has(stroke.id)) {
-                for (const p of stroke.points) {
-                  p.x += dx;
-                  p.y += dy;
-                }
-                stroke.bbox = computeStrokeBBox(stroke.points);
-              }
-            }
-            this.selectionBounds.minX += dx;
-            this.selectionBounds.maxX += dx;
-            this.selectionBounds.minY += dy;
-            this.selectionBounds.maxY += dy;
-            this.dragLastLogical = { x: pt.x, y: pt.y };
-            this.redrawStaticLayer();
-            this.redrawActiveLayer();
-          }
-        } else {
-          for (const ev of coalesced) {
-            const p = this.toLogicalPoint(ev.clientX, ev.clientY, ev.pressure);
-            this.lassoPoints.push({ x: p.x, y: p.y });
-          }
-          this.redrawActiveLayer();
+        for (const ev of coalesced) {
+          const p = this.toLogicalPoint(ev.clientX, ev.clientY, ev.pressure);
+          this.lassoPoints.push({ x: p.x, y: p.y });
         }
+        this.redrawActiveLayer();
         return;
       }
 
       if (this.currentTool === 'eraser') {
+        let lastPt: StrokePoint | null = null;
         for (const ev of coalesced) {
-          this.eraseAt(this.toLogicalPoint(ev.clientX, ev.clientY, ev.pressure));
+          lastPt = this.toLogicalPoint(ev.clientX, ev.clientY, ev.pressure);
+          this.eraseAt(lastPt);
+        }
+        if (lastPt) {
+          this.eraserCursorPt = { x: lastPt.x, y: lastPt.y };
+          this.redrawActiveLayer();
         }
         return;
       }
 
       if (!this.currentStroke) return;
 
+      if (this.snappedShapeSession) {
+        const lastEv = coalesced[coalesced.length - 1];
+        const lastPt = this.toLogicalPoint(lastEv.clientX, lastEv.clientY, lastEv.pressure);
+        this.updateSnappedShapeDrag(lastPt);
+        return;
+      }
+
       for (const ev of coalesced) {
         this.currentStroke.points.push(
           this.toLogicalPoint(ev.clientX, ev.clientY, ev.pressure)
         );
+      }
+
+      const latestPt = this.currentStroke.points[this.currentStroke.points.length - 1];
+      if (
+        !this.holdAnchorPoint ||
+        Math.hypot(latestPt.x - this.holdAnchorPoint.x, latestPt.y - this.holdAnchorPoint.y) >
+          HOLD_SNAP_MOVE_TOLERANCE
+      ) {
+        this.holdAnchorPoint = { x: latestPt.x, y: latestPt.y };
+        this.scheduleHoldSnap();
       }
 
       this.redrawActiveLayer();
@@ -1134,26 +2603,26 @@ public importNotebookState(saved: SavedNotebookState): void {
     const finishPointer = (e: PointerEvent) => {
       if (e.pointerId !== this.activePointerId) return;
       this.activePointerId = null;
+      this.cancelHoldSnapTimer();
 
-      if (this.imageTransformState) {
-        if (!this.didImageTransformMove) {
+      if (this.transformSession) {
+        this.finishTransformSession();
+        return;
+      }
+
+      if (this.currentTool === 'eraser') {
+        this.eraserCursorPt = null;
+        this.redrawActiveLayer();
+        if (!this.didEraseInGesture) {
           this.getCurrentPage().undoStack.pop();
         }
-        this.imageTransformState = null;
         this.notifyHistory();
         return;
       }
 
       if (this.currentTool === 'lasso') {
-        if (this.isDraggingSelection) {
-          this.isDraggingSelection = false;
-          this.dragLastLogical = null;
-          if (!this.didDragMove) {
-            this.getCurrentPage().undoStack.pop();
-          }
-          this.notifyHistory();
-        } else if (this.lassoPoints.length > 4) {
-          this.selectStrokesInsideLasso();
+        if (this.lassoPoints.length > 4) {
+          this.selectElementsInsideLasso();
         }
         this.lassoPoints = [];
         this.redrawActiveLayer();
@@ -1161,9 +2630,37 @@ public importNotebookState(saved: SavedNotebookState): void {
       }
 
       if (this.currentStroke && this.currentStroke.points.length > 0) {
-        this.pushUndoSnapshot();
-        this.currentStroke.bbox = computeStrokeBBox(this.currentStroke.points);
-        this.getCurrentPage().strokes.push(this.currentStroke);
+        const snapInfo = this.snappedShapeSession;
+        this.snappedShapeSession = null;
+        this.holdAnchorPoint = null;
+
+        this.currentStroke.bbox = computeStrokeBBox(
+          this.currentStroke.points,
+          Math.max(8, this.currentStroke.size / 2),
+          this.currentStroke.shape
+        );
+
+        const page = this.getCurrentPage();
+        if (snapInfo) {
+          this.pushUndoSnapshot();
+          const freehandStroke: Stroke = {
+            ...this.currentStroke,
+            shape: undefined,
+            isStylus: snapInfo.preSnapIsStylus,
+            points: snapInfo.preSnapPoints,
+            bbox: computeStrokeBBox(
+              snapInfo.preSnapPoints,
+              Math.max(8, this.currentStroke.size / 2)
+            ),
+          };
+          page.strokes.push(freehandStroke);
+          this.pushUndoSnapshot();
+          page.strokes[page.strokes.length - 1] = this.currentStroke;
+        } else {
+          this.pushUndoSnapshot();
+          page.strokes.push(this.currentStroke);
+        }
+
         this.currentStroke = null;
         this.clearCanvas(this.activeCtx);
         this.redrawStaticLayer();
@@ -1175,7 +2672,6 @@ public importNotebookState(saved: SavedNotebookState): void {
     this.activeCanvas.addEventListener('pointercancel', finishPointer);
   }
 
-  // funcionalidad lazo
   private isPointInPolygon(px: number, py: number, poly: { x: number; y: number }[]): boolean {
     let inside = false;
     for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
@@ -1190,17 +2686,17 @@ public importNotebookState(saved: SavedNotebookState): void {
     return inside;
   }
 
-  private selectStrokesInsideLasso(): void {
-    this.selectedStrokeIds.clear();
+  private selectElementsInsideLasso(): void {
     const page = this.getCurrentPage();
     const lassoBBox = computeStrokeBBox(
       this.lassoPoints.map((p) => ({ x: p.x, y: p.y, pressure: 0.5 })),
       0
     );
 
+    const matchedStrokes: string[] = [];
     for (const stroke of page.strokes) {
       if (stroke.points.length === 0) continue;
-      const sb = stroke.bbox || computeStrokeBBox(stroke.points);
+      const sb = stroke.bbox || computeStrokeBBox(stroke.points, 8, stroke.shape);
       if (
         sb.maxX < lassoBBox.minX ||
         sb.minX > lassoBBox.maxX ||
@@ -1217,69 +2713,91 @@ public importNotebookState(saved: SavedNotebookState): void {
         }
       }
       if (insideCount / stroke.points.length >= 0.45) {
-        this.selectedStrokeIds.add(stroke.id);
+        matchedStrokes.push(stroke.id);
       }
     }
 
-    this.recomputeSelectionBounds();
-    this.callbacks.onSelectionChanged(this.selectedStrokeIds.size > 0);
-  }
-
-  private recomputeSelectionBounds(): void {
-    if (this.selectedStrokeIds.size === 0) {
-      this.selectionBounds = null;
-      return;
-    }
-    let minX = Infinity,
-      minY = Infinity,
-      maxX = -Infinity,
-      maxY = -Infinity;
-    for (const stroke of this.getCurrentPage().strokes) {
-      if (!this.selectedStrokeIds.has(stroke.id)) continue;
-      for (const p of stroke.points) {
-        if (p.x < minX) minX = p.x;
-        if (p.y < minY) minY = p.y;
-        if (p.x > maxX) maxX = p.x;
-        if (p.y > maxY) maxY = p.y;
+    const matchedImages: string[] = [];
+    for (const im of page.images) {
+      const cx = im.x + im.width / 2;
+      const cy = im.y + im.height / 2;
+      if (this.isPointInPolygon(cx, cy, this.lassoPoints)) {
+        matchedImages.push(im.id);
       }
     }
-    const pad = 16;
-    this.selectionBounds = {
-      minX: Math.max(0, minX - pad),
-      minY: Math.max(0, minY - pad),
-      maxX: Math.min(PAGE_WIDTH, maxX + pad),
-      maxY: Math.min(PAGE_HEIGHT, maxY + pad),
-    };
+
+    this.setSelection(matchedStrokes, matchedImages);
   }
 
-  public clearSelection(): void {
-    this.selectedStrokeIds.clear();
-    this.selectionBounds = null;
-    this.lassoPoints = [];
-    this.redrawActiveLayer();
-    this.callbacks.onSelectionChanged(false);
-  }
-
-  public deleteSelectedStrokes(): void {
-    if (this.selectedStrokeIds.size === 0) return;
-    this.pushUndoSnapshot();
-    const page = this.getCurrentPage();
-    page.strokes = page.strokes.filter((s) => !this.selectedStrokeIds.has(s.id));
-    this.clearSelection();
-    this.redrawStaticLayer();
-    this.notifyAllState();
-  }
-
-  // historial goma
   private eraseAt(pt: StrokePoint): void {
     const page = this.getCurrentPage();
-    const prevCount = page.strokes.length;
-    page.strokes = page.strokes.filter(
-      (stroke) =>
-        !stroke.points.some((p) => Math.hypot(p.x - pt.x, p.y - pt.y) < this.eraserSize)
-    );
-    if (page.strokes.length !== prevCount) {
+    const radius = this.eraserSize;
+    let changed = false;
+
+    if (this.eraserMode === 'stroke') {
+      const nextStrokes = page.strokes.filter(
+        (stroke) => !this.isPointNearStroke(stroke, pt, radius)
+      );
+      if (nextStrokes.length !== page.strokes.length) {
+        page.strokes = nextStrokes;
+        changed = true;
+      }
+    } else if (this.eraserMode === 'highlighter') {
+      const nextStrokes = page.strokes.filter(
+        (stroke) =>
+          stroke.tool !== 'highlighter' || !this.isPointNearStroke(stroke, pt, radius)
+      );
+      if (nextStrokes.length !== page.strokes.length) {
+        page.strokes = nextStrokes;
+        changed = true;
+      }
+    } else {
+      const rebuilt: Stroke[] = [];
+      for (const stroke of page.strokes) {
+        const bb =
+          stroke.bbox ||
+          computeStrokeBBox(stroke.points, Math.max(8, stroke.size / 2), stroke.shape);
+        if (
+          pt.x < bb.minX - radius ||
+          pt.x > bb.maxX + radius ||
+          pt.y < bb.minY - radius ||
+          pt.y > bb.maxY + radius
+        ) {
+          rebuilt.push(stroke);
+          continue;
+        }
+
+        if (!this.isPointNearStroke(stroke, pt, radius)) {
+          rebuilt.push(stroke);
+          continue;
+        }
+
+        changed = true;
+        const sourcePoints = stroke.shape
+          ? sampleShapeToPoints(stroke.shape)
+          : stroke.points;
+        const fragments = splitPointsByEraserCircle(sourcePoints, pt, radius);
+
+        for (const frag of fragments) {
+          rebuilt.push({
+            ...stroke,
+            id: createId(),
+            shape: undefined,
+            points: frag,
+            bbox: computeStrokeBBox(frag, Math.max(8, stroke.size / 2)),
+          });
+        }
+      }
+
+      if (changed) {
+        page.strokes = rebuilt;
+      }
+    }
+
+    if (changed) {
+      this.didEraseInGesture = true;
       this.redrawStaticLayer();
+      this.callbacks.onStateDirty?.();
       this.callbacks.onPageChanged(this.currentPageIndex, this.pages.length);
     }
   }
@@ -1288,6 +2806,8 @@ public importNotebookState(saved: SavedNotebookState): void {
     return {
       strokes: page.strokes.map((s) => ({
         ...s,
+        bbox: s.bbox ? { ...s.bbox } : undefined,
+        shape: cloneShape(s.shape),
         points: s.points.map((p) => ({ ...p })),
       })),
       images: page.images.map((im) => ({
@@ -1318,7 +2838,6 @@ public importNotebookState(saved: SavedNotebookState): void {
     page.redoStack.push(this.capturePageSnapshot(page));
     this.restorePageSnapshot(page, page.undoStack.pop()!);
     this.clearSelection();
-    this.clearImageSelection();
     this.redrawStaticLayer();
     this.notifyAllState();
   }
@@ -1329,23 +2848,49 @@ public importNotebookState(saved: SavedNotebookState): void {
     page.undoStack.push(this.capturePageSnapshot(page));
     this.restorePageSnapshot(page, page.redoStack.pop()!);
     this.clearSelection();
-    this.clearImageSelection();
     this.redrawStaticLayer();
     this.notifyAllState();
   }
 
-  // renderizado de capas
+  private getZoomedPageDims(): { zoomedW: number; zoomedH: number } {
+    return {
+      zoomedW: Math.max(1, Math.round(this.baseWidth * this.lastBakeZoom)),
+      zoomedH: Math.max(1, Math.round(this.baseHeight * this.lastBakeZoom)),
+    };
+  }
+
   private clearCanvas(ctx: CanvasRenderingContext2D): void {
-    ctx.clearRect(0, 0, this.baseWidth, this.baseHeight);
+    const { zoomedW, zoomedH } = this.getZoomedPageDims();
+    const w = this.visW > 0 ? this.visW : zoomedW;
+    const h = this.visH > 0 ? this.visH : zoomedH;
+    ctx.clearRect(this.visX, this.visY, w, h);
   }
 
   private drawPageImages(
     ctx: CanvasRenderingContext2D,
     images: ImageObject[],
     scaleX: number,
-    scaleY: number
+    scaleY: number,
+    cullBounds?: BoundingBox
   ): void {
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+
     for (const img of images) {
+      if (cullBounds) {
+        const icx = img.x + img.width / 2;
+        const icy = img.y + img.height / 2;
+        const halfDiag = Math.hypot(img.width, img.height) / 2;
+        if (
+          icx + halfDiag < cullBounds.minX ||
+          icx - halfDiag > cullBounds.maxX ||
+          icy + halfDiag < cullBounds.minY ||
+          icy - halfDiag > cullBounds.maxY
+        ) {
+          continue;
+        }
+      }
+
       const asset = this.assetManager.getImageAsset(img.assetId);
       if (!asset) continue;
 
@@ -1367,47 +2912,50 @@ public importNotebookState(saved: SavedNotebookState): void {
     }
   }
 
-  private drawSelectedImageOverlay(
+  private drawSelectionBoxOverlay(
     ctx: CanvasRenderingContext2D,
-    img: ImageObject,
+    box: SelectionBox,
     scaleX: number,
     scaleY: number
   ): void {
-    const cx = (img.x + img.width / 2) * scaleX;
-    const cy = (img.y + img.height / 2) * scaleY;
-    const w = img.width * scaleX;
-    const h = img.height * scaleY;
+    const cx = box.cx * scaleX;
+    const cy = box.cy * scaleY;
+    const w = box.width * scaleX;
+    const h = box.height * scaleY;
     const accent = this.isCroppingImage ? '#f59e0b' : '#3b82f6';
+    const liveScale = Math.max(0.25, this.zoom / Math.max(0.01, this.lastBakeZoom));
 
     ctx.save();
     ctx.translate(cx, cy);
-    ctx.rotate(img.rotation);
+    ctx.rotate(box.rotation);
 
     ctx.strokeStyle = accent;
-    ctx.lineWidth = 2 / this.zoom;
-    if (this.isCroppingImage) {
-      ctx.setLineDash([6 / this.zoom, 4 / this.zoom]);
+    ctx.fillStyle = 'rgba(59, 130, 246, 0.05)';
+    ctx.lineWidth = 2 / liveScale;
+    if (this.isCroppingImage || this.selectedStrokeIds.size > 0) {
+      ctx.setLineDash([6 / liveScale, 4 / liveScale]);
+    }
+    if (!this.getSingleSelectedImage()) {
+      ctx.fillRect(-w / 2, -h / 2, w, h);
     }
     ctx.strokeRect(-w / 2, -h / 2, w, h);
     ctx.setLineDash([]);
 
-    // punto de rotacion (fuera de modo recorte)
     if (!this.isCroppingImage) {
-      const stemH = 28 / this.zoom;
+      const stemH = 28 / liveScale;
       ctx.beginPath();
       ctx.moveTo(0, -h / 2);
       ctx.lineTo(0, -h / 2 - stemH);
       ctx.stroke();
 
       ctx.beginPath();
-      ctx.arc(0, -h / 2 - stemH, 6.5 / this.zoom, 0, Math.PI * 2);
+      ctx.arc(0, -h / 2 - stemH, 6.5 / liveScale, 0, Math.PI * 2);
       ctx.fillStyle = '#ffffff';
       ctx.fill();
       ctx.stroke();
     }
 
-    // puntos esquina
-    const r = 6.5 / this.zoom;
+    const r = 6.5 / liveScale;
     const corners = [
       [-w / 2, -h / 2],
       [w / 2, -h / 2],
@@ -1433,23 +2981,60 @@ public importNotebookState(saved: SavedNotebookState): void {
     this.clearCanvas(this.activeCtx);
     if (this.baseWidth === 0 || this.baseHeight === 0) return;
 
-    const scaleX = this.baseWidth / PAGE_WIDTH;
-    const scaleY = this.baseHeight / PAGE_HEIGHT;
+    const { zoomedW, zoomedH } = this.getZoomedPageDims();
+    const scaleX = zoomedW / PAGE_WIDTH;
+    const scaleY = zoomedH / PAGE_HEIGHT;
+
+    if (this.transformSession !== null) {
+      const page = this.getCurrentPage();
+      const movingImages = page.images.filter((im) => this.selectedImageIds.has(im.id));
+      this.drawPageImages(this.activeCtx, movingImages, scaleX, scaleY);
+
+      for (const stroke of page.strokes) {
+        if (this.selectedStrokeIds.has(stroke.id)) {
+          renderStrokeToContext(this.activeCtx, stroke, scaleX, scaleY);
+        }
+      }
+    }
 
     if (this.currentStroke) {
       renderStrokeToContext(this.activeCtx, this.currentStroke, scaleX, scaleY);
     }
 
-    const selImg = this.getSelectedImage();
-    if (selImg) {
-      this.drawSelectedImageOverlay(this.activeCtx, selImg, scaleX, scaleY);
+    if (this.selectionBox) {
+      this.drawSelectionBoxOverlay(this.activeCtx, this.selectionBox, scaleX, scaleY);
+    }
+
+    if (this.eraserCursorPt && this.currentTool === 'eraser') {
+      const liveScale = Math.max(0.25, this.zoom / Math.max(0.01, this.lastBakeZoom));
+      this.activeCtx.save();
+      this.activeCtx.beginPath();
+      this.activeCtx.arc(
+        this.eraserCursorPt.x * scaleX,
+        this.eraserCursorPt.y * scaleY,
+        this.eraserSize * scaleX,
+        0,
+        Math.PI * 2
+      );
+      this.activeCtx.fillStyle =
+        this.eraserMode === 'highlighter'
+          ? 'rgba(250, 204, 21, 0.14)'
+          : 'rgba(148, 163, 184, 0.16)';
+      this.activeCtx.fill();
+      this.activeCtx.strokeStyle =
+        this.eraserMode === 'highlighter' ? '#eab308' : '#64748b';
+      this.activeCtx.lineWidth = 1.6 / liveScale;
+      this.activeCtx.setLineDash([4 / liveScale, 3 / liveScale]);
+      this.activeCtx.stroke();
+      this.activeCtx.restore();
     }
 
     if (this.lassoPoints.length > 1) {
+      const liveScale = Math.max(0.25, this.zoom / Math.max(0.01, this.lastBakeZoom));
       this.activeCtx.save();
       this.activeCtx.strokeStyle = '#3b82f6';
-      this.activeCtx.lineWidth = 2 / this.zoom;
-      this.activeCtx.setLineDash([6 / this.zoom, 4 / this.zoom]);
+      this.activeCtx.lineWidth = 2 / liveScale;
+      this.activeCtx.setLineDash([6 / liveScale, 4 / liveScale]);
       this.activeCtx.beginPath();
       this.activeCtx.moveTo(this.lassoPoints[0].x * scaleX, this.lassoPoints[0].y * scaleY);
       for (let i = 1; i < this.lassoPoints.length; i++) {
@@ -1458,39 +3043,33 @@ public importNotebookState(saved: SavedNotebookState): void {
       this.activeCtx.stroke();
       this.activeCtx.restore();
     }
-
-    if (this.selectionBounds) {
-      const { minX, minY, maxX, maxY } = this.selectionBounds;
-      this.activeCtx.save();
-      this.activeCtx.strokeStyle = '#3b82f6';
-      this.activeCtx.fillStyle = 'rgba(59, 130, 246, 0.08)';
-      this.activeCtx.lineWidth = 2 / this.zoom;
-      this.activeCtx.setLineDash([6 / this.zoom, 4 / this.zoom]);
-      const bx = minX * scaleX;
-      const by = minY * scaleY;
-      const bw = (maxX - minX) * scaleX;
-      const bh = (maxY - minY) * scaleY;
-      this.activeCtx.fillRect(bx, by, bw, bh);
-      this.activeCtx.strokeRect(bx, by, bw, bh);
-      this.activeCtx.restore();
-    }
   }
 
   public redrawStaticLayer(): void {
     if (this.baseWidth === 0 || this.baseHeight === 0) return;
     const page = this.getCurrentPage();
+    const isTransforming = this.transformSession !== null;
+    const { zoomedW, zoomedH } = this.getZoomedPageDims();
 
-    // 1. fondo/plantilla
+    const visW = this.visW > 0 ? this.visW : zoomedW;
+    const visH = this.visH > 0 ? this.visH : zoomedH;
+    const cullBounds: BoundingBox = {
+      minX: (this.visX / zoomedW) * PAGE_WIDTH,
+      minY: (this.visY / zoomedH) * PAGE_HEIGHT,
+      maxX: ((this.visX + visW) / zoomedW) * PAGE_WIDTH,
+      maxY: ((this.visY + visH) / zoomedH) * PAGE_HEIGHT,
+    };
+
     renderPageBackground(
       this.staticCtx,
-      this.baseWidth,
-      this.baseHeight,
+      zoomedW,
+      zoomedH,
       page.backgroundColor,
       page.template
     );
 
-    // 2. PDF protegido en fondo (si la página tiene uno)
     if (page.pdfBackground) {
+      const desiredPdfWidth = Math.round(zoomedW * this.renderDpr);
       const bitmap = this.assetManager.requestPdfPageBitmap(
         page.pdfBackground.pdfId,
         page.pdfBackground.pageNumber,
@@ -1498,22 +3077,36 @@ public importNotebookState(saved: SavedNotebookState): void {
           if (this.getCurrentPage().id === page.id) {
             this.redrawStaticLayer();
           }
-        }
+        },
+        desiredPdfWidth
       );
       if (bitmap) {
-        this.staticCtx.drawImage(bitmap, 0, 0, this.baseWidth, this.baseHeight);
+        this.staticCtx.imageSmoothingEnabled = true;
+        this.staticCtx.imageSmoothingQuality = 'high';
+        this.staticCtx.drawImage(bitmap, 0, 0, zoomedW, zoomedH);
       }
     }
 
+    const scaleX = zoomedW / PAGE_WIDTH;
+    const scaleY = zoomedH / PAGE_HEIGHT;
 
-    const scaleX = this.baseWidth / PAGE_WIDTH;
-    const scaleY = this.baseHeight / PAGE_HEIGHT;
+    const staticImages = isTransforming
+      ? page.images.filter((im) => !this.selectedImageIds.has(im.id))
+      : page.images;
+    this.drawPageImages(this.staticCtx, staticImages, scaleX, scaleY, cullBounds);
 
-    // 3. capa imagenes manipulables
-    this.drawPageImages(this.staticCtx, page.images, scaleX, scaleY);
-
-    // 4. capa superior, trazos vectoriales
     for (const stroke of page.strokes) {
+      if (isTransforming && this.selectedStrokeIds.has(stroke.id)) continue;
+      const bb =
+        stroke.bbox || computeStrokeBBox(stroke.points, Math.max(8, stroke.size / 2), stroke.shape);
+      if (
+        bb.maxX < cullBounds.minX ||
+        bb.minX > cullBounds.maxX ||
+        bb.maxY < cullBounds.minY ||
+        bb.minY > cullBounds.maxY
+      ) {
+        continue;
+      }
       renderStrokeToContext(this.staticCtx, stroke, scaleX, scaleY);
     }
   }
@@ -1529,7 +3122,7 @@ public importNotebookState(saved: SavedNotebookState): void {
 
     renderPageBackground(ctx, thumbW, thumbH, page.backgroundColor, page.template);
 
-      if (page.pdfBackground) {
+    if (page.pdfBackground) {
       const bitmap = this.assetManager.getCachedActiveBitmap(
         page.pdfBackground.pdfId,
         page.pdfBackground.pageNumber
@@ -1538,7 +3131,6 @@ public importNotebookState(saved: SavedNotebookState): void {
         ctx.drawImage(bitmap, 0, 0, thumbW, thumbH);
       }
     }
-
 
     const sx = thumbW / PAGE_WIDTH;
     const sy = thumbH / PAGE_HEIGHT;
@@ -1550,12 +3142,57 @@ public importNotebookState(saved: SavedNotebookState): void {
     return off.toDataURL('image/png');
   }
 
+  public async renderPageToCanvas(
+    pageIndex: number,
+    scale = 2.0
+  ): Promise<HTMLCanvasElement> {
+    const page = this.pages[pageIndex];
+    const outW = Math.round(PAGE_WIDTH * scale);
+    const outH = Math.round(PAGE_HEIGHT * scale);
+
+    const off = document.createElement('canvas');
+    off.width = outW;
+    off.height = outH;
+    const ctx = off.getContext('2d')!;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+
+    renderPageBackground(ctx, outW, outH, page.backgroundColor, page.template);
+
+    if (page.pdfBackground) {
+      await this.assetManager.bakePdfPages(page.pdfBackground.pdfId, [
+        page.pdfBackground.pageNumber,
+      ]);
+      const bitmap =
+        this.assetManager.requestPdfPageBitmap(
+          page.pdfBackground.pdfId,
+          page.pdfBackground.pageNumber,
+          () => {},
+          outW
+        ) ||
+        this.assetManager.getCachedActiveBitmap(
+          page.pdfBackground.pdfId,
+          page.pdfBackground.pageNumber
+        );
+      if (bitmap) {
+        ctx.drawImage(bitmap, 0, 0, outW, outH);
+      }
+    }
+
+    this.drawPageImages(ctx, page.images, scale, scale);
+
+    for (const stroke of page.strokes) {
+      renderStrokeToContext(ctx, stroke, scale, scale);
+    }
+
+    return off;
+  }
+
   private notifyHistory(): void {
     const page = this.getCurrentPage();
     this.callbacks.onHistoryChanged(page.undoStack.length > 0, page.redoStack.length > 0);
     this.callbacks.onStateDirty?.();
   }
-
 
   private notifyAllState(): void {
     this.notifyHistory();

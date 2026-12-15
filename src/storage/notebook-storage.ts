@@ -114,6 +114,36 @@ export class NotebookStorage {
       console.error('Error guardando imagen en IndexedDB:', err);
     }
   }
+    public async deleteImage(id: string): Promise<void> {
+    const db = await this.openDatabase();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction('images', 'readwrite');
+      tx.objectStore('images').delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  public async clearAllImages(): Promise<void> {
+    const db = await this.openDatabase();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction('images', 'readwrite');
+      tx.objectStore('images').clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  public async clearActivePdf(): Promise<void> {
+    const db = await this.openDatabase();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction('activePdf', 'readwrite');
+      tx.objectStore('activePdf').clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
 
   public async getAllImages(): Promise<StoredFileRecord[]> {
     try {

@@ -1,8 +1,10 @@
-import { defineConfig } from 'vite'
+import { defineConfig } from 'vite';
 
-// https://vite.dev/config/
 export default defineConfig({
+  server: {
+    host: true,
+  },
   optimizeDeps: {
-    include: ['pdfjs-dist'],  //lo meto para que no me recargue todo el tiempo la pagina con cada pdf subido
+    include: ['fflate', 'jspdf'], //para que no me recargue la pagina con pdf o con ink
   },
 });

@@ -2,22 +2,28 @@ export const PAGE_WIDTH = 1000;
 export const PAGE_HEIGHT = 1414;
 
 export type ToolType = 'pen' | 'highlighter' | 'eraser' | 'lasso';
+export type EraserMode = 'stroke' | 'highlighter' | 'partial';
 export type PageTemplate = 'blank' | 'lined' | 'grid' | 'dots';
 
 export interface PageBgOption {
-  id: string;
-  label: string;
   hex: string;
+  label: string;
 }
 
 export const PAGE_BG_OPTIONS: PageBgOption[] = [
-  { id: 'white', label: 'Blanco puro', hex: '#FFFFFF' },
-  { id: 'gray', label: 'Gris claro', hex: '#E6E6E6' },
-  { id: 'blush', label: 'Rosa suave', hex: '#F5DDDD' },
-  { id: 'ice', label: 'Celeste grisáceo', hex: '#CBDADD' },
-  { id: 'cream', label: 'Crema cálido', hex: '#F4E4D7' },
-  { id: 'black', label: 'Negro puro', hex: '#000000' },
+  { hex: '#FFFFFF', label: 'Blanco' },
+  { hex: '#E6E6E6', label: 'Gris claro' },
+  { hex: '#F5DDDD', label: 'Rosa suave' },
+  { hex: '#CBDADD', label: 'Celeste grisáceo' },
+  { hex: '#F4E4D7', label: 'Crema cálido' },
+  { hex: '#000000', label: 'Negro' },
 ];
+
+export interface StrokePoint {
+  x: number;
+  y: number;
+  pressure: number;
+}
 
 export interface BoundingBox {
   minX: number;
@@ -26,45 +32,61 @@ export interface BoundingBox {
   maxY: number;
 }
 
-export interface StrokePoint {
-  x: number;
-  y: number;
-  pressure: number;
-}
+export type GeometricShape =
+  | {
+      kind: 'line';
+      x1: number;
+      y1: number;
+      x2: number;
+      y2: number;
+    }
+  | {
+      kind: 'polygon';
+      vertices: { x: number; y: number }[];
+    }
+  | {
+      kind: 'ellipse';
+      cx: number;
+      cy: number;
+      rx: number;
+      ry: number;
+      rotation: number;
+    };
 
 export interface Stroke {
   id: string;
-  tool: 'pen' | 'highlighter';
+  tool: ToolType;
   color: string;
   size: number;
   isStylus: boolean;
   points: StrokePoint[];
   bbox?: BoundingBox;
+  shape?: GeometricShape;
   groupId?: string;
 }
 
 export interface ImageCrop {
-  sx: number; // normalizado [0 .. 1]
-  sy: number; // normalizado [0 .. 1]
-  sw: number; // normalizado (0 .. 1]
-  sh: number; // normalizado (0 .. 1]
+  sx: number;
+  sy: number;
+  sw: number;
+  sh: number;
 }
 
 export interface ImageObject {
   id: string;
   assetId: string;
-  x: number; // coordenada en [0 .. 1000]
-  y: number; // coordenada en [0 .. 1414]
+  x: number;
+  y: number;
   width: number;
   height: number;
-  rotation: number; // radianes
+  rotation: number;
   crop: ImageCrop;
   groupId?: string;
 }
 
 export interface PdfBackgroundRef {
   pdfId: string;
-  pageNumber: number; // 1-based
+  pageNumber: number;
 }
 
 export interface PageSnapshot {
@@ -93,19 +115,18 @@ export interface SerializedPageData {
   strokes: Stroke[];
 }
 
-export interface SavedToolState {
-  currentTool: ToolType;
-  currentColor: string;
-  penSize: number;
-  highlighterSize: number;
-  eraserSize: number;
-  palmRejection: boolean;
-  lockImageAspectRatio: boolean;
-}
-
 export interface SavedNotebookState {
   pages: SerializedPageData[];
   currentPageIndex: number;
-  toolState?: SavedToolState;
+  toolState?: {
+    currentTool: ToolType;
+    currentColor: string;
+    penSize: number;
+    highlighterSize: number;
+    eraserSize: number;
+    eraserMode?: EraserMode;
+    palmRejection: boolean;
+    lockImageAspectRatio: boolean;
+  };
   updatedAt: number;
 }
