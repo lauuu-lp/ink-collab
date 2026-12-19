@@ -1,0 +1,27 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "ink-collab",
+  "main": "./worker/index.ts",
+  "compatibility_date": "2026-12-18",
+  "preview_urls": true,
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "kv_namespaces": [
+    {
+      "binding": "SIGNALING_KV",
+      "id": "34e8d66994ce475f93de7f13988fa39a"
+    }
+  ],
+  "previews": {
+    "kv_namespaces": [
+      {
+        "binding": "SIGNALING_KV",
+        "id": "d62c28c0a5e44572b54090467ee972ec"
+      }
+    ]
+  }
+}

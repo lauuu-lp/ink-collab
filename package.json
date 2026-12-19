@@ -6,7 +6,10 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "types": "npx wrangler types",
+    "dev:cf": "npm run build && npx wrangler dev",
+    "deploy": "npm run build && npx wrangler deploy"
   },
   "devDependencies": {
     "@types/uuid": "^10.0.0",
@@ -15,7 +18,8 @@
     "@vitejs/devtools-vite": "^0.8.3",
     "typescript": "~7.0.2",
     "vite": "^8.4.0",
-    "vite-plugin-pwa": "^2.0.0"
+    "vite-plugin-pwa": "^2.0.0",
+    "wrangler": "^4.176.0"
   },
   "dependencies": {
     "fflate": "^0.8.4",
