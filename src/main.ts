@@ -1327,7 +1327,8 @@ function handleUIAction(e: Event): void {
     target.closest('#btn-left-drawer-tab') ||
     target.closest('#pdf-modal') ||
     target.closest('#ink-modal') ||
-    target.closest('#paste-modal')
+    target.closest('#paste-modal') ||
+    target.closest('#collab-debug-panel')
   ) {
     return;
   }
@@ -1723,4 +1724,11 @@ window.addEventListener('pagehide', () => {
       await clearPendingInkFile();
     }
   }
+
+  if (new URLSearchParams(window.location.search).has("test-collab")) {
+  void import("./collab/debug-panel").then(({ mountCollabDebugPanel }) => {
+    mountCollabDebugPanel();
+  });
+}
+
 })();
