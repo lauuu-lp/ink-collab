@@ -456,6 +456,8 @@ let colorPicker: ColorPickerPopover | null = null;
 let assetDrawer: AssetDrawer | null = null;
 let isEngineReady = false;
 let saveTimer: number | null = null;
+let localSavePaused = false;
+let isCollabReadOnly = false;
 
 function getNotebookTitle(): string {
   const dateTag = new Date().toISOString().slice(0, 10);
@@ -517,7 +519,7 @@ function enableHorizontalToolbarScroll(container: HTMLElement): void {
 enableHorizontalToolbarScroll(toolbarScroll);
 
 async function flushSave(): Promise<void> {
-  if (!isEngineReady) return;
+  if (!isEngineReady || localSavePaused) return;
   if (saveTimer !== null) {
     window.clearTimeout(saveTimer);
     saveTimer = null;
@@ -1207,6 +1209,38 @@ function syncPageStyleUI(): void {
   });
 }
 
+function setCollabReadOnlyUI(readOnly: boolean): void {
+  isCollabReadOnly = readOnly;
+  const idsToDisable = [
+    'tool-pen',
+    'tool-highlighter',
+    'tool-eraser',
+    'tool-lasso',
+    'btn-auto-shapes',
+    'btn-rainbow',
+    'btn-insert',
+    'btn-paste',
+    'btn-more',
+    'btn-add-page-below',
+    'btn-drawer-add',
+    'btn-clear-all-pages',
+  ];
+  for (const id of idsToDisable) {
+    const el = document.getElementById(id) as HTMLButtonElement | null;
+    if (el) el.disabled = readOnly;
+  }
+  document.querySelectorAll<HTMLButtonElement>('.ink-preset').forEach((btn) => {
+    btn.disabled = readOnly;
+  });
+  if (readOnly) {
+    closeAllPopovers();
+    statusPill.textContent = 'Modo solo lectura (Visitante)';
+  }
+  if (!pagesDrawer.classList.contains('hidden')) {
+    renderDrawerThumbnails();
+  }
+}
+
 function renderDrawerThumbnails(): void {
   const pages = engine.getPages();
   const activeIdx = engine.getCurrentPageIndex();
@@ -1215,21 +1249,21 @@ function renderDrawerThumbnails(): void {
   drawerList.innerHTML = pages
     .map(
       (_page, idx) => `
-      <div class="thumb-card ${idx === activeIdx ? 'active' : ''}" data-idx="${idx}" draggable="true">
+      <div class="thumb-card ${idx === activeIdx ? 'active' : ''}" data-idx="${idx}" draggable="${isCollabReadOnly ? 'false' : 'true'}">
         <img src="${engine.renderPageThumbnail(idx)}" alt="Página ${idx + 1}" />
         <div class="thumb-footer">
           <span class="thumb-num">Pág. ${idx + 1}</span>
           <div class="thumb-actions">
-            <button type="button" class="icon-btn thumb-move-up" data-up="${idx}" ${idx === 0 ? 'disabled' : ''} title="Subir página">
+            <button type="button" class="icon-btn thumb-move-up" data-up="${idx}" ${idx === 0 || isCollabReadOnly ? 'disabled' : ''} title="Subir página">
               ${EXTRA_ICONS.chevronUp}
             </button>
-            <button type="button" class="icon-btn thumb-move-down" data-down="${idx}" ${idx === total - 1 ? 'disabled' : ''} title="Bajar página">
+            <button type="button" class="icon-btn thumb-move-down" data-down="${idx}" ${idx === total - 1 || isCollabReadOnly ? 'disabled' : ''} title="Bajar página">
               ${EXTRA_ICONS.chevronDown}
             </button>
-            <button type="button" class="icon-btn thumb-dup" data-dup="${idx}" title="Duplicar página">
+            <button type="button" class="icon-btn thumb-dup" data-dup="${idx}" ${isCollabReadOnly ? 'disabled' : ''} title="Duplicar página">
               ${EXTRA_ICONS.duplicatePage}
             </button>
-            <button type="button" class="icon-btn thumb-del" data-del="${idx}" title="Eliminar página">
+            <button type="button" class="icon-btn thumb-del" data-del="${idx}" ${isCollabReadOnly ? 'disabled' : ''} title="Eliminar página">
               ${ICONS.trash}
             </button>
           </div>
@@ -1240,6 +1274,7 @@ function renderDrawerThumbnails(): void {
 }
 
 drawerList.addEventListener('dragstart', (e: DragEvent) => {
+  if (isCollabReadOnly) return;
   const card = (e.target as HTMLElement | null)?.closest('.thumb-card') as HTMLElement | null;
   if (!card) return;
   draggedPageIndex = Number(card.dataset.idx);
@@ -1350,6 +1385,19 @@ function handleUIAction(e: Event): void {
 
   if (e.cancelable) e.preventDefault();
   e.stopPropagation();
+
+  const allowedInReadOnly =
+    btn.id === 'btn-download-menu' ||
+    btn.id === 'btn-prev-page' ||
+    btn.id === 'btn-next-page' ||
+    btn.id === 'btn-toggle-drawer' ||
+    btn.id === 'btn-zoom-reset' ||
+    btn.id === 'btn-palm' ||
+    btn.classList.contains('thumb-card');
+
+  if (isCollabReadOnly && !allowedInReadOnly) {
+    return;
+  }
 
   if (btn.id === 'btn-download-menu') {
     insertPopover.classList.add('hidden');
@@ -1623,6 +1671,7 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
   if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) {
     return;
   }
+  if (isCollabReadOnly && e.key !== 'Escape') return;
 
   const mod = e.ctrlKey || e.metaKey;
   if (mod && e.key.toLowerCase() === 'z') {
@@ -1670,6 +1719,7 @@ window.addEventListener('paste', async (e: ClipboardEvent) => {
   if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) {
     return;
   }
+  if (isCollabReadOnly) return;
 
   const items = e.clipboardData?.items;
   if (items) {
@@ -1708,27 +1758,46 @@ window.addEventListener('pagehide', () => {
   await assetManager.restoreFromStorage();
   assetDrawer?.refresh();
 
-  const savedNotebook = await storage.loadNotebook();
-  if (savedNotebook && savedNotebook.pages.length > 0) {
-    engine.importNotebookState(savedNotebook);
-    syncUIAfterNotebookLoad(`Sesión restaurada (${engine.getPages().length} pág.)`);
-  }
+  const params = new URLSearchParams(window.location.search);
+  const isGuestRoomUrl = params.has('room');
 
-  const recoveredInkFile = await loadPendingInkFile();
-  if (recoveredInkFile) {
-    try {
-      const parsed = await parseInkArchive(recoveredInkFile);
-      openInkConfirmModal(parsed);
-      statusPill.textContent = 'Selecciona cómo abrir el archivo .ink';
-    } catch {
-      await clearPendingInkFile();
+  if (isGuestRoomUrl) {
+    localSavePaused = true;
+    statusPill.textContent = 'Enlace de sala detectado — pulsa Unirse';
+  } else {
+    const savedNotebook = await storage.loadNotebook();
+    if (savedNotebook && savedNotebook.pages.length > 0) {
+      engine.importNotebookState(savedNotebook);
+      syncUIAfterNotebookLoad(`Sesión restaurada (${engine.getPages().length} pág.)`);
+    }
+
+    const recoveredInkFile = await loadPendingInkFile();
+    if (recoveredInkFile) {
+      try {
+        const parsed = await parseInkArchive(recoveredInkFile);
+        openInkConfirmModal(parsed);
+        statusPill.textContent = 'Selecciona cómo abrir el archivo .ink';
+      } catch {
+        await clearPendingInkFile();
+      }
     }
   }
 
-  if (new URLSearchParams(window.location.search).has("test-collab")) {
-  void import("./collab/debug-panel").then(({ mountCollabDebugPanel }) => {
-    mountCollabDebugPanel();
-  });
-}
-
+  if (params.has('test-collab')) {
+    void import('./collab/debug-panel').then(({ mountCollabDebugPanel }) => {
+      mountCollabDebugPanel({
+        engine,
+        setLocalSavePaused: (paused) => {
+          localSavePaused = paused;
+        },
+        setReadOnlyUI: setCollabReadOnlyUI,
+        syncUIAfterCollab: () => {
+          syncPageStyleUI();
+          if (!pagesDrawer.classList.contains('hidden')) {
+            renderDrawerThumbnails();
+          }
+        },
+      });
+    });
+  }
 })();

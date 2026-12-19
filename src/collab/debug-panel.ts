@@ -1,26 +1,16 @@
-import { CollabTransport, parseRoomLink } from "./collab-transport";
-import type { TransportTestMessage } from "./types";
+import type { CanvasEngine } from "../canvas/canvas-engine";
+import { CollabBridge } from "./collab-bridge";
+import { parseRoomLink } from "./collab-transport";
+import { SessionManager } from "./session-manager";
 
-function parseTestMessage(raw: string): TransportTestMessage | null {
-  try {
-    const data: unknown = JSON.parse(raw);
-    if (
-      typeof data === "object" &&
-      data !== null &&
-      "kind" in data &&
-      "sentAt" in data &&
-      (data.kind === "ping" || data.kind === "pong") &&
-      typeof data.sentAt === "number"
-    ) {
-      return { kind: data.kind, sentAt: data.sentAt };
-    }
-    return null;
-  } catch {
-    return null;
-  }
+export interface DebugPanelDeps {
+  engine: CanvasEngine;
+  setLocalSavePaused: (paused: boolean) => void;
+  setReadOnlyUI: (readOnly: boolean) => void;
+  syncUIAfterCollab: () => void;
 }
 
-export function mountCollabDebugPanel(): void {
+export function mountCollabDebugPanel(deps: DebugPanelDeps): void {
   if (document.getElementById("collab-debug-panel")) return;
 
   const panel = document.createElement("div");
@@ -30,7 +20,7 @@ export function mountCollabDebugPanel(): void {
     "right:12px",
     "bottom:12px",
     "z-index:9999",
-    "width:320px",
+    "width:340px",
     "max-width:calc(100vw - 24px)",
     "background:#111827",
     "color:#f3f4f6",
@@ -42,12 +32,16 @@ export function mountCollabDebugPanel(): void {
   ].join(";");
 
   const title = document.createElement("div");
-  title.textContent = "Test WebRTC P2P (Parte 2)";
+  title.textContent = "Collab P2P en vivo (Parte 3B)";
   title.style.cssText = "font-weight:700;margin-bottom:6px;font-size:13px;";
 
   const status = document.createElement("div");
   status.textContent = "Estado: idle";
-  status.style.cssText = "color:#93c5fd;margin-bottom:8px;font-weight:600;";
+  status.style.cssText = "color:#93c5fd;margin-bottom:2px;font-weight:600;";
+
+  const roleLine = document.createElement("div");
+  roleLine.textContent = "Rol confirmado: sin autenticar";
+  roleLine.style.cssText = "color:#d1d5db;margin-bottom:8px;font-size:11px;";
 
   const controls = document.createElement("div");
   controls.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;";
@@ -72,7 +66,7 @@ export function mountCollabDebugPanel(): void {
 
   const logBox = document.createElement("pre");
   logBox.style.cssText =
-    "margin:0;padding:6px;max-height:140px;overflow:auto;background:#030712;border-radius:6px;white-space:pre-wrap;font-size:11px;color:#d1d5db;";
+    "margin:0;padding:6px;max-height:150px;overflow:auto;background:#030712;border-radius:6px;white-space:pre-wrap;font-size:11px;color:#d1d5db;";
 
   const appendLog = (text: string) => {
     const time = new Date().toLocaleTimeString();
@@ -80,47 +74,100 @@ export function mountCollabDebugPanel(): void {
     logBox.scrollTop = logBox.scrollHeight;
   };
 
-  const pingBtn = makeButton("Enviar ping");
+  const pingBtn = makeButton("Ping");
+  const forceOpBtn = makeButton("Forzar op (test)");
   const closeBtn = makeButton("Desconectar");
+
   setButtonDisabled(pingBtn, true);
+  setButtonDisabled(forceOpBtn, true);
   setButtonDisabled(closeBtn, true);
 
-  const transport = new CollabTransport({
+  let bridge: CollabBridge;
+
+  const session = new SessionManager({
     onStateChange: (state, detail) => {
       status.textContent = `Estado: ${state}`;
       status.style.color =
         state === "connected" ? "#86efac" : state === "error" ? "#fca5a5" : "#93c5fd";
       appendLog(detail ? `${state}: ${detail}` : state);
-      setButtonDisabled(pingBtn, state !== "connected");
+
+      if (state !== "connected") {
+        roleLine.textContent = "Rol confirmado: sin autenticar";
+        setButtonDisabled(pingBtn, true);
+        setButtonDisabled(forceOpBtn, true);
+      }
+      if (state === "disconnected" || state === "error") {
+        bridge.detach();
+      }
       setButtonDisabled(closeBtn, state === "idle" || state === "disconnected");
     },
-    onMessage: (raw) => {
-      const msg = parseTestMessage(raw);
-      if (!msg) {
-        appendLog(`Mensaje: ${raw}`);
-        return;
-      }
+    onAuthenticated: (role, remotePeerId) => {
+      roleLine.textContent = session.getIsHost()
+        ? `Tú: host (editor) | Invitado: ${role}`
+        : `Rol confirmado por Host: ${role}${role === "viewer" ? " (solo lectura)" : ""}`;
+      roleLine.style.color = role === "editor" ? "#86efac" : "#fde68a";
+      appendLog(`AUTH OK → ${role} (peer ${remotePeerId})`);
 
-      if (msg.kind === "ping") {
-        appendLog("← ping recibido, enviando pong...");
-        const reply: TransportTestMessage = { kind: "pong", sentAt: msg.sentAt };
-        transport.send(JSON.stringify(reply));
-      } else {
-        const rtt = Date.now() - msg.sentAt;
-        appendLog(`← pong recibido (RTT: ${rtt} ms)`);
-      }
+      setButtonDisabled(pingBtn, false);
+      setButtonDisabled(forceOpBtn, false);
+      bridge.handleAuthenticated(role);
     },
+    onAuthRejected: (reason) => {
+      roleLine.textContent = `Acceso rechazado: ${reason}`;
+      roleLine.style.color = "#fca5a5";
+      appendLog(`AUTH RECHAZADO → ${reason}`);
+    },
+    onSyncState: (snapshot) => {
+      bridge.handleSyncState(snapshot);
+    },
+    onRemoteLiveStroke: (event) => {
+      bridge.handleRemoteLiveStroke(event);
+    },
+    onRemoteOp: (op) => {
+      bridge.handleRemoteOp(op);
+    },
+    onBlockedOp: (reason, kind) => {
+      appendLog(`BLOQUEADO (${kind}): ${reason}`);
+    },
+    onPingRtt: (rttMs) => {
+      appendLog(`← pong (RTT: ${rttMs} ms)`);
+    },
+    onLog: (text) => {
+      appendLog(text);
+    },
+  });
+
+  bridge = new CollabBridge({
+    engine: deps.engine,
+    session,
+    setLocalSavePaused: deps.setLocalSavePaused,
+    setReadOnlyUI: deps.setReadOnlyUI,
+    syncUIAfterCollab: deps.syncUIAfterCollab,
+    onLog: appendLog,
   });
 
   pingBtn.addEventListener("click", () => {
-    const msg: TransportTestMessage = { kind: "ping", sentAt: Date.now() };
-    const sent = transport.send(JSON.stringify(msg));
-    appendLog(sent ? "→ ping enviado" : "No se pudo enviar: canal cerrado");
+    const ok = session.sendPing();
+    appendLog(ok ? "→ ping enviado" : "No autenticado aún");
+  });
+
+  forceOpBtn.addEventListener("click", () => {
+    const sent = session.sendUnsafeOpForTest("stroke:patch", 0, {
+      pageId: deps.engine.getCurrentPage().id,
+      upsert: [],
+      removeIds: [],
+    });
+    appendLog(
+      sent
+        ? "→ op forzada enviada (revisa si el Host la bloquea)"
+        : "Sin sesión autenticada"
+    );
   });
 
   closeBtn.addEventListener("click", () => {
-    transport.close();
-    appendLog("Conexión cerrada manualmente");
+    bridge.detach();
+    session.close();
+    appendLog("Sesión cerrada manualmente");
   });
 
   const addLinkRow = (label: string, url: string) => {
@@ -151,26 +198,26 @@ export function mountCollabDebugPanel(): void {
   const roomInfo = parseRoomLink();
 
   if (roomInfo) {
-    appendLog(`Sala detectada (${roomInfo.role}): ${roomInfo.roomId}`);
+    appendLog(`Link detectado (dice ${roomInfo.role}): ${roomInfo.roomId}`);
     const joinBtn = makeButton(`Unirse (${roomInfo.role})`);
     joinBtn.addEventListener("click", async () => {
       setButtonDisabled(joinBtn, true);
       try {
-        await transport.joinRoom(roomInfo.roomId);
+        await session.joinAsGuest(roomInfo);
       } catch (err) {
         appendLog(err instanceof Error ? err.message : "Error al unirse");
         setButtonDisabled(joinBtn, false);
       }
     });
-    controls.append(joinBtn, pingBtn, closeBtn);
+    controls.append(joinBtn, pingBtn, forceOpBtn, closeBtn);
   } else {
     const createBtn = makeButton("Crear sala (Host)");
     createBtn.addEventListener("click", async () => {
       setButtonDisabled(createBtn, true);
       linksBox.innerHTML = "";
       try {
-        const room = await transport.hostRoom(true);
-        appendLog(`Sala creada: ${room.roomId}`);
+        const room = await session.startHosting(true);
+        appendLog(`Sala creada (tu peerId: ${session.getLocalPeerId()})`);
         addLinkRow("Editor", room.editorUrl);
         addLinkRow("Visitante", room.viewerUrl);
       } catch (err) {
@@ -178,12 +225,9 @@ export function mountCollabDebugPanel(): void {
         setButtonDisabled(createBtn, false);
       }
     });
-    controls.append(createBtn, pingBtn, closeBtn);
+    controls.append(createBtn, pingBtn, forceOpBtn, closeBtn);
   }
 
-  panel.append(title, status, controls, linksBox, logBox);
+  panel.append(title, status, roleLine, controls, linksBox, logBox);
   document.body.append(panel);
 }
-
-
-//es temporal para no usar Devtools
