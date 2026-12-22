@@ -1,6 +1,7 @@
 const ROOM_ID_RE = /^[a-zA-Z0-9_-]{16,64}$/;
-const MAX_PAYLOAD_BYTES = 32 * 1024; // 32 KB (un SDP suele ocupar pocos KB)
-const SIGNAL_TTL_SECONDS = 600; // 10 minutos (mínimo permitido en KV: 60 s)
+const HOST_TOKEN_RE = /^[a-zA-Z0-9_-]{16,128}$/;
+const MAX_PAYLOAD_BYTES = 32 * 1024; // 32 KB 
+const SIGNAL_TTL_SECONDS = 3600; // 1 hora (minimo permitido en KV: 60 s)
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -12,7 +13,33 @@ function json(data: unknown, status = 200): Response {
   });
 }
 
-async function readJsonPayload(request: Request): Promise<string | Response> {
+function safeEqual(a: string, b: string): boolean {
+  const encoder = new TextEncoder();
+  const aBytes = encoder.encode(a);
+  const bBytes = encoder.encode(b);
+  const maxLen = Math.max(aBytes.length, bBytes.length);
+  let diff = aBytes.length ^ bBytes.length;
+
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (aBytes[i] ?? 0) ^ (bBytes[i] ?? 0);
+  }
+
+  return diff === 0;
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  const raw = new TextEncoder().encode(value);
+  const bytes = new Uint8Array(raw.byteLength);
+  bytes.set(raw);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function readJsonObject(
+  request: Request
+): Promise<Record<string, unknown> | Response> {
   const declaredLength = Number(request.headers.get("content-length") ?? "0");
   if (declaredLength > MAX_PAYLOAD_BYTES) {
     return json({ error: "payload_too_large" }, 413);
@@ -28,7 +55,7 @@ async function readJsonPayload(request: Request): Promise<string | Response> {
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
       return json({ error: "invalid_json_object" }, 400);
     }
-    return JSON.stringify(parsed);
+    return parsed as Record<string, unknown>;
   } catch {
     return json({ error: "invalid_json" }, 400);
   }
@@ -38,7 +65,7 @@ export default {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url);
 
-    // Si por alguna razón entra una ruta fuera de /api/, la devolvemos al frontend estático
+    // si por alguna razón entra una ruta fuera de /api/ se devuelve al frontend estático
     if (!url.pathname.startsWith("/api/")) {
       return env.ASSETS.fetch(request);
     }
@@ -47,7 +74,7 @@ export default {
       return json({ ok: true });
     }
 
-    // Rutas: /api/rooms/:roomId/offer  y  /api/rooms/:roomId/answer
+    // rutas: /api/rooms/:roomId/offer  y  /api/rooms/:roomId/answer
     const match = url.pathname.match(/^\/api\/rooms\/([^/]+)\/(offer|answer)$/);
     if (!match) {
       return json({ error: "not_found" }, 404);
@@ -58,22 +85,109 @@ export default {
       return json({ error: "invalid_room_id" }, 400);
     }
 
-    const key = `room:${roomId}:${kind}`;
+    const hostKey = `room:${roomId}:host`;
+    const offerKey = `room:${roomId}:offer`;
+    const answerKey = `room:${roomId}:answer`;
+    const key = kind === "offer" ? offerKey : answerKey;
 
-    if (request.method === "POST") {
-      const payload = await readJsonPayload(request);
-      if (payload instanceof Response) return payload;
-
-      // Evita sobrescritura accidental (mejor esfuerzo, KV es eventualmente consistente)
-      const existing = await env.SIGNALING_KV.get(key);
-      if (existing !== null) {
-        return json({ error: "already_exists" }, 409);
+    if (request.method === "DELETE" && kind === "offer") {
+      const hostToken = request.headers.get("X-Host-Token")?.trim() ?? "";
+      if (!HOST_TOKEN_RE.test(hostToken)) {
+        return json({ error: "missing_or_invalid_host_token" }, 401);
       }
 
-      await env.SIGNALING_KV.put(key, payload, {
+      const existingHostHash = await env.SIGNALING_KV.get(hostKey);
+      if (existingHostHash !== null) {
+        const incomingHash = await sha256Hex(hostToken);
+        if (!safeEqual(existingHostHash, incomingHash)) {
+          return json({ error: "forbidden" }, 403);
+        }
+      }
+
+      await env.SIGNALING_KV.delete(offerKey);
+      await env.SIGNALING_KV.delete(answerKey);
+
+      const keepHost = url.searchParams.get("keepHost") === "1";
+      if (!keepHost) {
+        await env.SIGNALING_KV.delete(hostKey);
+      } else if (existingHostHash !== null) {
+        await env.SIGNALING_KV.put(hostKey, existingHostHash, {
+          expirationTtl: SIGNAL_TTL_SECONDS,
+        });
+      }
+
+      return json({ ok: true }, 200);
+    }
+
+    if (request.method === "POST") {
+      const body = await readJsonObject(request);
+      if (body instanceof Response) return body;
+
+      if (body.type !== kind || typeof body.sdp !== "string") {
+        return json({ error: "invalid_sdp_payload" }, 400);
+      }
+      if (
+        body.offerId !== undefined &&
+        (typeof body.offerId !== "string" ||
+          body.offerId.length === 0 ||
+          body.offerId.length > 128)
+      ) {
+        return json({ error: "invalid_offer_id" }, 400);
+      }
+
+      if (kind === "offer") {
+        const hostToken = request.headers.get("X-Host-Token")?.trim() ?? "";
+        const existingHostHash = await env.SIGNALING_KV.get(hostKey);
+
+        if (hostToken.length > 0) {
+          if (!HOST_TOKEN_RE.test(hostToken)) {
+            return json({ error: "invalid_host_token" }, 400);
+          }
+          const incomingHash = await sha256Hex(hostToken);
+          if (existingHostHash !== null && !safeEqual(existingHostHash, incomingHash)) {
+            return json({ error: "forbidden" }, 403);
+          }
+          await env.SIGNALING_KV.put(hostKey, incomingHash, {
+            expirationTtl: SIGNAL_TTL_SECONDS,
+          });
+        } else if (
+          existingHostHash !== null ||
+          (await env.SIGNALING_KV.get(offerKey)) !== null
+        ) {
+          return json({ error: "already_exists" }, 409);
+        }
+
+        // al publicar una oferta nueva se descarta cualquier answer anterior
+        await env.SIGNALING_KV.delete(answerKey);
+        await env.SIGNALING_KV.put(offerKey, JSON.stringify(body), {
+          expirationTtl: SIGNAL_TTL_SECONDS,
+        });
+        return json({ ok: true, key: offerKey, ttlSeconds: SIGNAL_TTL_SECONDS }, 201);
+      }
+
+      // kind === "answer" permite sobrescribir solo si coincide con la oferta activa
+      const rawOffer = await env.SIGNALING_KV.get(offerKey);
+      if (rawOffer === null) {
+        return json({ error: "offer_not_found" }, 404);
+      }
+
+      try {
+        const offer = JSON.parse(rawOffer) as Record<string, unknown>;
+        if (
+          typeof offer.offerId === "string" &&
+          offer.offerId.length > 0 &&
+          body.offerId !== offer.offerId
+        ) {
+          return json({ error: "stale_offer" }, 409);
+        }
+      } catch {
+        return json({ error: "invalid_stored_offer" }, 500);
+      }
+
+      await env.SIGNALING_KV.put(answerKey, JSON.stringify(body), {
         expirationTtl: SIGNAL_TTL_SECONDS,
       });
-      return json({ ok: true, key, ttlSeconds: SIGNAL_TTL_SECONDS }, 201);
+      return json({ ok: true, key: answerKey, ttlSeconds: SIGNAL_TTL_SECONDS }, 201);
     }
 
     if (request.method === "GET") {

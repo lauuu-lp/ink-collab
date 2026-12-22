@@ -98,6 +98,36 @@ export class AssetManager {
     return await loadingTask.promise;
   }
 
+  private clearPdfCachesForId(pdfId: string): void {
+    const prefix = `${pdfId}:`;
+    for (const [key, cached] of Array.from(this.pageBitmapCache.entries())) {
+      if (key.startsWith(prefix)) {
+        cached.bitmap.close();
+        this.pageBitmapCache.delete(key);
+      }
+    }
+    for (const key of Array.from(this.pendingPageRenders)) {
+      if (key.startsWith(prefix)) {
+        this.pendingPageRenders.delete(key);
+      }
+    }
+    for (const key of Array.from(this.thumbCache.keys())) {
+      if (key.startsWith(prefix)) {
+        this.thumbCache.delete(key);
+      }
+    }
+    for (const key of Array.from(this.pendingThumbRenders)) {
+      if (key.startsWith(prefix)) {
+        this.pendingThumbRenders.delete(key);
+      }
+    }
+    for (const key of Array.from(this.bakedBlobs.keys())) {
+      if (key.startsWith(prefix)) {
+        this.bakedBlobs.delete(key);
+      }
+    }
+  }
+
   public async restoreFromStorage(): Promise<void> {
     try {
       const savedImages = await this.storage.getAllImages();
@@ -211,26 +241,36 @@ export class AssetManager {
   public async restoreImageBlobWithId(
     preferredId: string,
     blob: Blob,
-    name = 'Imagen'
+    name = 'Imagen',
+    persist = true
   ): Promise<string> {
     const id = preferredId || createAssetId();
+    const safeName = name || 'Imagen';
+    const bitmap = await decodeBlobToImageBitmap(blob);
+
     const existing = this.images.get(id) ?? this.retainedImages.get(id);
     if (existing) {
       existing.bitmap.close();
       this.retainedImages.delete(id);
     }
-    const bitmap = await decodeBlobToImageBitmap(blob);
+
     this.images.set(id, {
       id,
-      name,
+      name: safeName,
       blob,
       bitmap,
       naturalWidth: bitmap.width,
       naturalHeight: bitmap.height,
     });
-    void this.storage
-      .saveImage({ id, name, blob })
-      .catch((err) => console.warn('No se pudo persistir imagen restaurada:', err));
+
+    if (persist) {
+      try {
+        await this.storage.saveImage({ id, name: safeName, blob });
+      } catch (err) {
+        console.warn('No se pudo persistir imagen restaurada:', err);
+      }
+    }
+
     return id;
   }
 
@@ -323,17 +363,23 @@ export class AssetManager {
   public async restorePdfBytesWithId(
     preferredId: string,
     bytes: Uint8Array,
-    filename = 'documento.pdf'
+    filename = 'documento.pdf',
+    persist = true
   ): Promise<string> {
     const id = preferredId || createAssetId();
+    const safeFilename = filename || 'documento.pdf';
     const copy = new Uint8Array(bytes.byteLength);
     copy.set(bytes);
 
     const doc = await this.openPdfDocument(copy);
 
+    if (this.pdfs.has(id)) {
+      this.clearPdfCachesForId(id);
+    }
+
     this.pdfs.set(id, {
       id,
-      filename,
+      filename: safeFilename,
       numPages: doc.numPages,
       doc,
       bytes: copy,
@@ -341,10 +387,16 @@ export class AssetManager {
     this.activePdfId = id;
     this.dismissedPdfPages.clear();
 
-    const pdfBlob = new Blob([copy], { type: 'application/pdf' });
-    void this.storage
-      .saveActivePdf({ id, name: filename, blob: pdfBlob })
-      .catch((err) => console.warn('No se pudo persistir PDF restaurado:', err));
+    if (persist) {
+      try {
+        const copyForBlob = new Uint8Array(copy.byteLength);
+        copyForBlob.set(copy);
+        const pdfBlob = new Blob([copyForBlob], { type: 'application/pdf' });
+        await this.storage.saveActivePdf({ id, name: safeFilename, blob: pdfBlob });
+      } catch (err) {
+        console.warn('No se pudo persistir PDF restaurado:', err);
+      }
+    }
 
     return id;
   }
@@ -481,7 +533,6 @@ export class AssetManager {
 
     return cached?.bitmap ?? null;
   }
-
 
   public requestPdfThumbnail(
     pdfId: string,

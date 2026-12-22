@@ -17,12 +17,14 @@ import {
 } from '../models/stroke';
 import type {
   CollabEngineAdapter,
+  CollabImagePatchPayload,
   CollabNotebookSnapshot,
   CollabOpKind,
   CollabPageAddPayload,
   CollabPageClearPayload,
   CollabPageDeletePayload,
   CollabPageMovePayload,
+  CollabPagePdfPayload,
   CollabPageResetPayload,
   CollabPageStylePayload,
   CollabStrokePatchPayload,
@@ -63,9 +65,20 @@ function cloneStroke(s: Stroke): Stroke {
   };
 }
 
+function cloneImage(im: ImageObject): ImageObject {
+  return {
+    ...im,
+    crop: { ...im.crop },
+  };
+}
+
 interface CollabHistoryEntry {
-  forward: CollabStrokePatchPayload;
-  inverse: CollabStrokePatchPayload;
+  strokeForward?: CollabStrokePatchPayload;
+  strokeInverse?: CollabStrokePatchPayload;
+  imageForward?: CollabImagePatchPayload;
+  imageInverse?: CollabImagePatchPayload;
+  pdfForward?: CollabPagePdfPayload;
+  pdfInverse?: CollabPagePdfPayload;
 }
 
 function computeShapeBBox(shape: GeometricShape, padding: number): BoundingBox {
@@ -516,6 +529,7 @@ export class CanvasEngine {
   private gestureRemovedStrokes = new Map<string, Stroke>();
   private gestureAddedStrokes = new Map<string, Stroke>();
   private collabTransformBeforeStrokes: Stroke[] = [];
+  private collabTransformBeforeImages: ImageObject[] = [];
   private activeFormatUndoEntry: CollabHistoryEntry | null = null;
   private activeFormatPageId: string | null = null;
   private activeFormatBeforeStrokes: Stroke[] = [];
@@ -614,6 +628,7 @@ export class CanvasEngine {
     this.gestureRemovedStrokes.clear();
     this.gestureAddedStrokes.clear();
     this.collabTransformBeforeStrokes = [];
+    this.collabTransformBeforeImages = [];
     this.activeFormatUndoEntry = null;
     this.activeFormatPageId = null;
     this.activeFormatBeforeStrokes = [];
@@ -636,6 +651,7 @@ export class CanvasEngine {
       this.activePointerId = null;
       this.transformSession = null;
       this.collabTransformBeforeStrokes = [];
+      this.collabTransformBeforeImages = [];
       this.clearSelection();
       this.redrawStaticLayer();
       this.redrawActiveLayer();
@@ -647,12 +663,19 @@ export class CanvasEngine {
     return this.readOnly;
   }
 
+  public refreshAssets(): void {
+    this.redrawStaticLayer();
+    this.redrawActiveLayer();
+    this.callbacks.onPageChanged(this.currentPageIndex, this.pages.length);
+  }
+
   private serializePageForCollab(page: PageData): SerializedPageData {
     return {
       id: page.id,
       template: page.template,
       backgroundColor: page.backgroundColor,
-      images: [],
+      pdfBackground: page.pdfBackground ? { ...page.pdfBackground } : undefined,
+      images: page.images.map(cloneImage),
       strokes: page.strokes.map(cloneStroke),
     };
   }
@@ -718,6 +741,14 @@ export class CanvasEngine {
     switch (kind) {
       case 'stroke:patch':
         this.applyStrokePatchLocal(payload as CollabStrokePatchPayload);
+        return;
+
+      case 'image:patch':
+        this.applyImagePatchLocal(payload as CollabImagePatchPayload);
+        return;
+
+      case 'page:pdf':
+        this.applyPagePdfLocal(payload as CollabPagePdfPayload);
         return;
 
       case 'stroke:add': {
@@ -896,10 +927,118 @@ export class CanvasEngine {
     this.collabAdapter?.onLocalOp(kind, pageIndex, payload);
   }
 
+  private emitCollabImagePatch(
+    pageIndex: number,
+    patch: CollabImagePatchPayload
+  ): void {
+    if (this.collabAdapter?.onLocalImagePatch) {
+      this.collabAdapter.onLocalImagePatch(pageIndex, patch);
+    } else {
+      this.emitCollabOp('image:patch', pageIndex, patch);
+    }
+  }
+
   private cloneSelectedStrokes(page: PageData): Stroke[] {
     return page.strokes
       .filter((s) => this.selectedStrokeIds.has(s.id))
       .map(cloneStroke);
+  }
+
+  private cloneSelectedImages(page: PageData): ImageObject[] {
+    return page.images
+      .filter((im) => this.selectedImageIds.has(im.id))
+      .map(cloneImage);
+  }
+
+  private applyImagePatchLocal(patch: CollabImagePatchPayload): void {
+    const page = this.pages.find((p) => p.id === patch.pageId);
+    if (!page) return;
+
+    const removeSet = new Set(patch.removeIds ?? []);
+    if (removeSet.size > 0) {
+      page.images = page.images.filter((im) => !removeSet.has(im.id));
+    }
+
+    for (const rawImg of patch.upsert ?? []) {
+      const cloned: ImageObject = {
+        ...rawImg,
+        crop: rawImg.crop
+          ? { ...rawImg.crop }
+          : { sx: 0, sy: 0, sw: 1, sh: 1 },
+      };
+      const existingIdx = page.images.findIndex((im) => im.id === cloned.id);
+      if (existingIdx >= 0) {
+        page.images[existingIdx] = cloned;
+      } else {
+        page.images.push(cloned);
+      }
+    }
+
+    if (page.id === this.getCurrentPage().id) {
+      let selectionAffected = false;
+      for (const rid of removeSet) {
+        if (this.selectedImageIds.delete(rid)) {
+          selectionAffected = true;
+        }
+      }
+      if (
+        !selectionAffected &&
+        (patch.upsert ?? []).some((im) => this.selectedImageIds.has(im.id))
+      ) {
+        selectionAffected = true;
+      }
+      if (selectionAffected) {
+        if (this.selectedStrokeIds.size === 0 && this.selectedImageIds.size === 0) {
+          this.selectionBox = null;
+          this.isCroppingImage = false;
+        } else {
+          this.recomputeSelectionBox();
+        }
+        this.notifySelectionState();
+      }
+      this.redrawStaticLayer();
+      this.redrawActiveLayer();
+    }
+
+    this.callbacks.onStateDirty?.();
+  }
+
+  private applyPagePdfLocal(payload: CollabPagePdfPayload): void {
+    const page = this.pages.find((p) => p.id === payload.pageId);
+    if (!page) return;
+    page.pdfBackground = payload.pdfBackground
+      ? { ...payload.pdfBackground }
+      : undefined;
+    if (page.id === this.getCurrentPage().id) {
+      this.redrawStaticLayer();
+    }
+    this.callbacks.onPageChanged(this.currentPageIndex, this.pages.length);
+    this.callbacks.onStateDirty?.();
+  }
+
+  private applyCollabHistoryStep(
+    entry: CollabHistoryEntry,
+    direction: 'undo' | 'redo'
+  ): void {
+    const strokePatch =
+      direction === 'undo' ? entry.strokeInverse : entry.strokeForward;
+    const imagePatch =
+      direction === 'undo' ? entry.imageInverse : entry.imageForward;
+    const pdfPatch =
+      direction === 'undo' ? entry.pdfInverse : entry.pdfForward;
+
+    if (strokePatch) {
+      this.applyStrokePatchLocal(strokePatch);
+      this.emitCollabOp('stroke:patch', this.currentPageIndex, strokePatch);
+    }
+    if (imagePatch) {
+      this.applyImagePatchLocal(imagePatch);
+      this.emitCollabImagePatch(this.currentPageIndex, imagePatch);
+    }
+    if (pdfPatch) {
+      this.applyPagePdfLocal(pdfPatch);
+      this.emitCollabOp('page:pdf', this.currentPageIndex, pdfPatch);
+    }
   }
 
   private recordErasedStroke(stroke: Stroke): void {
@@ -1219,7 +1358,7 @@ export class CanvasEngine {
     const asset = this.assetManager.getImageAsset(assetId);
     if (!asset) return;
 
-    this.pushUndoSnapshot();
+    if (!this.collabAdapter) this.pushUndoSnapshot();
     const aspect = asset.naturalWidth / Math.max(1, asset.naturalHeight);
     const maxW = 460;
     const maxH = 580;
@@ -1254,6 +1393,18 @@ export class CanvasEngine {
 
     const page = this.getCurrentPage();
     page.images.push(newImg);
+    if (this.collabAdapter) {
+      const forward: CollabImagePatchPayload = {
+        pageId: page.id,
+        upsert: [cloneImage(newImg)],
+        removeIds: [],
+      };
+      this.pushCollabUndo(page.id, {
+        imageForward: forward,
+        imageInverse: { pageId: page.id, upsert: [], removeIds: [newImg.id] },
+      });
+      this.emitCollabImagePatch(this.currentPageIndex, forward);
+    }
     this.setSelection([], [newImg.id]);
     this.redrawStaticLayer();
     this.notifyAllState();
@@ -1262,9 +1413,22 @@ export class CanvasEngine {
   public async applyPdfPageToCurrent(pdfId: string, pageNumber: number): Promise<void> {
     if (this.readOnly) return;
     await this.assetManager.bakePdfPages(pdfId, [pageNumber]);
-    this.pushUndoSnapshot();
+    if (this.readOnly) return;
     const page = this.getCurrentPage();
+    const prevPdfBg = page.pdfBackground ? { ...page.pdfBackground } : undefined;
+    if (!this.collabAdapter) this.pushUndoSnapshot();
     page.pdfBackground = { pdfId, pageNumber };
+    if (this.collabAdapter) {
+      const forward: CollabPagePdfPayload = {
+        pageId: page.id,
+        pdfBackground: { pdfId, pageNumber },
+      };
+      this.pushCollabUndo(page.id, {
+        pdfForward: forward,
+        pdfInverse: { pageId: page.id, pdfBackground: prevPdfBg },
+      });
+      this.emitCollabOp('page:pdf', this.currentPageIndex, forward);
+    }
     this.redrawStaticLayer();
     this.notifyAllState();
   }
@@ -1279,16 +1443,41 @@ export class CanvasEngine {
     if (pageNumbers.length === 0) return;
 
     await this.assetManager.bakePdfPages(pdfId, pageNumbers, onProgress);
+    if (this.readOnly) return;
 
     if (mode === 'overwrite') {
       let targetIdx = this.currentPageIndex;
       for (let i = 0; i < pageNumbers.length; i++) {
         const ref: PdfBackgroundRef = { pdfId, pageNumber: pageNumbers[i] };
         if (targetIdx < this.pages.length) {
-          if (targetIdx === this.currentPageIndex) this.pushUndoSnapshot();
-          this.pages[targetIdx].pdfBackground = ref;
+          const targetPage = this.pages[targetIdx];
+          const prevPdfBg = targetPage.pdfBackground
+            ? { ...targetPage.pdfBackground }
+            : undefined;
+          if (!this.collabAdapter && targetIdx === this.currentPageIndex) {
+            this.pushUndoSnapshot();
+          }
+          targetPage.pdfBackground = ref;
+          if (this.collabAdapter) {
+            const pdfForward: CollabPagePdfPayload = {
+              pageId: targetPage.id,
+              pdfBackground: { ...ref },
+            };
+            if (targetIdx === this.currentPageIndex) {
+              this.pushCollabUndo(targetPage.id, {
+                pdfForward,
+                pdfInverse: { pageId: targetPage.id, pdfBackground: prevPdfBg },
+              });
+            }
+            this.emitCollabOp('page:pdf', targetIdx, pdfForward);
+          }
         } else {
-          this.pages.push(this.createEmptyPage('blank', '#FFFFFF', ref));
+          const newPage = this.createEmptyPage('blank', '#FFFFFF', ref);
+          this.pages.push(newPage);
+          this.emitCollabOp('page:add', targetIdx, {
+            page: this.serializePageForCollab(newPage),
+            insertIndex: targetIdx,
+          });
         }
         targetIdx++;
       }
@@ -1300,6 +1489,12 @@ export class CanvasEngine {
         this.createEmptyPage('blank', '#FFFFFF', { pdfId, pageNumber: pNum })
       );
       this.pages.splice(insertAt, 0, ...newPages);
+      for (let i = 0; i < newPages.length; i++) {
+        this.emitCollabOp('page:add', insertAt + i, {
+          page: this.serializePageForCollab(newPages[i]),
+          insertIndex: insertAt + i,
+        });
+      }
       this.goToPage(insertAt);
     }
   }
@@ -1518,12 +1713,26 @@ export class CanvasEngine {
       const trueAspect = this.getImageNaturalAspect(img);
       const currentAspect = img.width / Math.max(1, img.height);
       if (Math.abs(currentAspect - trueAspect) > 0.005) {
-        this.pushUndoSnapshot();
+        const page = this.getCurrentPage();
+        const beforeImg = this.collabAdapter ? cloneImage(img) : null;
+        if (!this.collabAdapter) this.pushUndoSnapshot();
         const cx = img.x + img.width / 2;
         const cy = img.y + img.height / 2;
         img.height = img.width / trueAspect;
         img.x = cx - img.width / 2;
         img.y = cy - img.height / 2;
+        if (this.collabAdapter && beforeImg) {
+          const forward: CollabImagePatchPayload = {
+            pageId: page.id,
+            upsert: [cloneImage(img)],
+            removeIds: [],
+          };
+          this.pushCollabUndo(page.id, {
+            imageForward: forward,
+            imageInverse: { pageId: page.id, upsert: [beforeImg], removeIds: [] },
+          });
+          this.emitCollabImagePatch(this.currentPageIndex, forward);
+        }
         this.recomputeSelectionBox();
         this.redrawStaticLayer();
         this.redrawActiveLayer();
@@ -1566,8 +1775,8 @@ export class CanvasEngine {
       };
       if (!this.activeFormatUndoEntry) {
         const entry: CollabHistoryEntry = {
-          forward,
-          inverse: {
+          strokeForward: forward,
+          strokeInverse: {
             pageId: targetPageId,
             upsert: this.activeFormatBeforeStrokes,
             removeIds: [],
@@ -1576,7 +1785,7 @@ export class CanvasEngine {
         this.activeFormatUndoEntry = entry;
         this.pushCollabUndo(targetPageId, entry);
       } else {
-        this.activeFormatUndoEntry.forward = forward;
+        this.activeFormatUndoEntry.strokeForward = forward;
       }
       this.collabAdapter.onLocalFormatPatch(this.currentPageIndex, forward);
     }
@@ -1594,7 +1803,8 @@ export class CanvasEngine {
     if (total < 2) return;
 
     const page = this.getCurrentPage();
-    const before = this.collabAdapter ? this.cloneSelectedStrokes(page) : [];
+    const beforeStrokes = this.collabAdapter ? this.cloneSelectedStrokes(page) : [];
+    const beforeImages = this.collabAdapter ? this.cloneSelectedImages(page) : [];
     if (!this.collabAdapter) this.pushUndoSnapshot();
     const newGroupId = createId();
 
@@ -1605,18 +1815,29 @@ export class CanvasEngine {
       if (this.selectedImageIds.has(im.id)) im.groupId = newGroupId;
     }
 
-    if (this.collabAdapter && before.length > 0) {
-      const after = this.cloneSelectedStrokes(page);
-      const forward: CollabStrokePatchPayload = {
-        pageId: page.id,
-        upsert: after,
-        removeIds: [],
-      };
-      this.pushCollabUndo(page.id, {
-        forward,
-        inverse: { pageId: page.id, upsert: before, removeIds: [] },
-      });
-      this.emitCollabOp('stroke:patch', this.currentPageIndex, forward);
+    if (this.collabAdapter && (beforeStrokes.length > 0 || beforeImages.length > 0)) {
+      const entry: CollabHistoryEntry = {};
+      if (beforeStrokes.length > 0) {
+        const strokeForward: CollabStrokePatchPayload = {
+          pageId: page.id,
+          upsert: this.cloneSelectedStrokes(page),
+          removeIds: [],
+        };
+        entry.strokeForward = strokeForward;
+        entry.strokeInverse = { pageId: page.id, upsert: beforeStrokes, removeIds: [] };
+        this.emitCollabOp('stroke:patch', this.currentPageIndex, strokeForward);
+      }
+      if (beforeImages.length > 0) {
+        const imageForward: CollabImagePatchPayload = {
+          pageId: page.id,
+          upsert: this.cloneSelectedImages(page),
+          removeIds: [],
+        };
+        entry.imageForward = imageForward;
+        entry.imageInverse = { pageId: page.id, upsert: beforeImages, removeIds: [] };
+        this.emitCollabImagePatch(this.currentPageIndex, imageForward);
+      }
+      this.pushCollabUndo(page.id, entry);
     }
 
     this.notifySelectionState();
@@ -1628,7 +1849,8 @@ export class CanvasEngine {
     if (this.selectedStrokeIds.size + this.selectedImageIds.size === 0) return;
 
     const page = this.getCurrentPage();
-    const before = this.collabAdapter ? this.cloneSelectedStrokes(page) : [];
+    const beforeStrokes = this.collabAdapter ? this.cloneSelectedStrokes(page) : [];
+    const beforeImages = this.collabAdapter ? this.cloneSelectedImages(page) : [];
     if (!this.collabAdapter) this.pushUndoSnapshot();
 
     for (const s of page.strokes) {
@@ -1638,18 +1860,29 @@ export class CanvasEngine {
       if (this.selectedImageIds.has(im.id)) im.groupId = undefined;
     }
 
-    if (this.collabAdapter && before.length > 0) {
-      const after = this.cloneSelectedStrokes(page);
-      const forward: CollabStrokePatchPayload = {
-        pageId: page.id,
-        upsert: after,
-        removeIds: [],
-      };
-      this.pushCollabUndo(page.id, {
-        forward,
-        inverse: { pageId: page.id, upsert: before, removeIds: [] },
-      });
-      this.emitCollabOp('stroke:patch', this.currentPageIndex, forward);
+    if (this.collabAdapter && (beforeStrokes.length > 0 || beforeImages.length > 0)) {
+      const entry: CollabHistoryEntry = {};
+      if (beforeStrokes.length > 0) {
+        const strokeForward: CollabStrokePatchPayload = {
+          pageId: page.id,
+          upsert: this.cloneSelectedStrokes(page),
+          removeIds: [],
+        };
+        entry.strokeForward = strokeForward;
+        entry.strokeInverse = { pageId: page.id, upsert: beforeStrokes, removeIds: [] };
+        this.emitCollabOp('stroke:patch', this.currentPageIndex, strokeForward);
+      }
+      if (beforeImages.length > 0) {
+        const imageForward: CollabImagePatchPayload = {
+          pageId: page.id,
+          upsert: this.cloneSelectedImages(page),
+          removeIds: [],
+        };
+        entry.imageForward = imageForward;
+        entry.imageInverse = { pageId: page.id, upsert: beforeImages, removeIds: [] };
+        this.emitCollabImagePatch(this.currentPageIndex, imageForward);
+      }
+      this.pushCollabUndo(page.id, entry);
     }
 
     this.notifySelectionState();
@@ -1661,20 +1894,33 @@ export class CanvasEngine {
     if (this.selectedStrokeIds.size === 0 && this.selectedImageIds.size === 0) return;
     const page = this.getCurrentPage();
     const deletedStrokes = this.cloneSelectedStrokes(page);
+    const deletedImages = this.cloneSelectedImages(page);
     if (!this.collabAdapter) this.pushUndoSnapshot();
     page.strokes = page.strokes.filter((s) => !this.selectedStrokeIds.has(s.id));
     page.images = page.images.filter((im) => !this.selectedImageIds.has(im.id));
-    if (this.collabAdapter && deletedStrokes.length > 0) {
-      const forward: CollabStrokePatchPayload = {
-        pageId: page.id,
-        upsert: [],
-        removeIds: deletedStrokes.map((s) => s.id),
-      };
-      this.pushCollabUndo(page.id, {
-        forward,
-        inverse: { pageId: page.id, upsert: deletedStrokes, removeIds: [] },
-      });
-      this.emitCollabOp('stroke:patch', this.currentPageIndex, forward);
+    if (this.collabAdapter && (deletedStrokes.length > 0 || deletedImages.length > 0)) {
+      const entry: CollabHistoryEntry = {};
+      if (deletedStrokes.length > 0) {
+        const strokeForward: CollabStrokePatchPayload = {
+          pageId: page.id,
+          upsert: [],
+          removeIds: deletedStrokes.map((s) => s.id),
+        };
+        entry.strokeForward = strokeForward;
+        entry.strokeInverse = { pageId: page.id, upsert: deletedStrokes, removeIds: [] };
+        this.emitCollabOp('stroke:patch', this.currentPageIndex, strokeForward);
+      }
+      if (deletedImages.length > 0) {
+        const imageForward: CollabImagePatchPayload = {
+          pageId: page.id,
+          upsert: [],
+          removeIds: deletedImages.map((im) => im.id),
+        };
+        entry.imageForward = imageForward;
+        entry.imageInverse = { pageId: page.id, upsert: deletedImages, removeIds: [] };
+        this.emitCollabImagePatch(this.currentPageIndex, imageForward);
+      }
+      this.pushCollabUndo(page.id, entry);
     }
     this.clearSelection();
     this.redrawStaticLayer();
@@ -1846,34 +2092,53 @@ export class CanvasEngine {
     }
 
     const newImageIds: string[] = [];
+    const addedImages: ImageObject[] = [];
     for (const im of this.clipboard.images) {
       const nid = createId();
-      page.images.push({
+      const newIm: ImageObject = {
         ...im,
         id: nid,
         groupId: mapGroup(im.groupId),
         x: im.x + dx,
         y: im.y + dy,
         crop: { ...im.crop },
-      });
+      };
+      page.images.push(newIm);
+      addedImages.push(cloneImage(newIm));
       newImageIds.push(nid);
     }
 
-    if (this.collabAdapter && addedStrokes.length > 0) {
-      const forward: CollabStrokePatchPayload = {
-        pageId: page.id,
-        upsert: addedStrokes,
-        removeIds: [],
-      };
-      this.pushCollabUndo(page.id, {
-        forward,
-        inverse: {
+    if (this.collabAdapter && (addedStrokes.length > 0 || addedImages.length > 0)) {
+      const entry: CollabHistoryEntry = {};
+      if (addedStrokes.length > 0) {
+        const strokeForward: CollabStrokePatchPayload = {
+          pageId: page.id,
+          upsert: addedStrokes,
+          removeIds: [],
+        };
+        entry.strokeForward = strokeForward;
+        entry.strokeInverse = {
           pageId: page.id,
           upsert: [],
           removeIds: addedStrokes.map((s) => s.id),
-        },
-      });
-      this.emitCollabOp('stroke:patch', this.currentPageIndex, forward);
+        };
+        this.emitCollabOp('stroke:patch', this.currentPageIndex, strokeForward);
+      }
+      if (addedImages.length > 0) {
+        const imageForward: CollabImagePatchPayload = {
+          pageId: page.id,
+          upsert: addedImages,
+          removeIds: [],
+        };
+        entry.imageForward = imageForward;
+        entry.imageInverse = {
+          pageId: page.id,
+          upsert: [],
+          removeIds: addedImages.map((im) => im.id),
+        };
+        this.emitCollabImagePatch(this.currentPageIndex, imageForward);
+      }
+      this.pushCollabUndo(page.id, entry);
     }
 
     this.setSelection(newStrokeIds, newImageIds);
@@ -1889,7 +2154,8 @@ export class CanvasEngine {
     if (this.readOnly) return false;
     try {
       const asset = await this.assetManager.addImageBlob(blob, 'Imagen pegada');
-      this.pushUndoSnapshot();
+      if (this.readOnly) return false;
+      if (!this.collabAdapter) this.pushUndoSnapshot();
 
       const vpRect = this.viewport.getBoundingClientRect();
       const wrapRect = this.wrapper.getBoundingClientRect();
@@ -1936,6 +2202,18 @@ export class CanvasEngine {
 
       const page = this.getCurrentPage();
       page.images.push(newImg);
+      if (this.collabAdapter) {
+        const forward: CollabImagePatchPayload = {
+          pageId: page.id,
+          upsert: [cloneImage(newImg)],
+          removeIds: [],
+        };
+        this.pushCollabUndo(page.id, {
+          imageForward: forward,
+          imageInverse: { pageId: page.id, upsert: [], removeIds: [newImg.id] },
+        });
+        this.emitCollabImagePatch(this.currentPageIndex, forward);
+      }
       this.setSelection([], [newImg.id]);
       this.redrawStaticLayer();
       this.notifyAllState();
@@ -2099,6 +2377,7 @@ export class CanvasEngine {
 
     if (this.collabAdapter) {
       this.collabTransformBeforeStrokes = this.cloneSelectedStrokes(page);
+      this.collabTransformBeforeImages = this.cloneSelectedImages(page);
     } else {
       this.pushUndoSnapshot();
     }
@@ -2144,34 +2423,73 @@ export class CanvasEngine {
     }
     if (!this.didTransformMove) {
       if (!this.collabAdapter) this.getCurrentPage().undoStack.pop();
-    } else if (this.collabAdapter && this.collabTransformBeforeStrokes.length > 0) {
+    } else if (
+      this.collabAdapter &&
+      (this.collabTransformBeforeStrokes.length > 0 ||
+        this.collabTransformBeforeImages.length > 0)
+    ) {
       const page = this.getCurrentPage();
-      const beforeMap = new Map(
+      const beforeStrokeMap = new Map(
         this.collabTransformBeforeStrokes.map((s) => [s.id, s])
       );
       const afterStrokes: Stroke[] = [];
       const beforeStrokes: Stroke[] = [];
       for (const s of page.strokes) {
-        const b = beforeMap.get(s.id);
+        const b = beforeStrokeMap.get(s.id);
         if (b) {
           beforeStrokes.push(b);
           afterStrokes.push(cloneStroke(s));
         }
       }
-      if (afterStrokes.length > 0) {
-        const forward: CollabStrokePatchPayload = {
-          pageId: page.id,
-          upsert: afterStrokes,
-          removeIds: [],
-        };
-        this.pushCollabUndo(page.id, {
-          forward,
-          inverse: { pageId: page.id, upsert: beforeStrokes, removeIds: [] },
-        });
-        this.emitCollabOp('stroke:patch', this.currentPageIndex, forward);
+
+      const beforeImageMap = new Map(
+        this.collabTransformBeforeImages.map((im) => [im.id, im])
+      );
+      const afterImages: ImageObject[] = [];
+      const beforeImages: ImageObject[] = [];
+      for (const im of page.images) {
+        const b = beforeImageMap.get(im.id);
+        if (b) {
+          beforeImages.push(b);
+          afterImages.push(cloneImage(im));
+        }
+      }
+
+      if (afterStrokes.length > 0 || afterImages.length > 0) {
+        const entry: CollabHistoryEntry = {};
+        if (afterStrokes.length > 0) {
+          const strokeForward: CollabStrokePatchPayload = {
+            pageId: page.id,
+            upsert: afterStrokes,
+            removeIds: [],
+          };
+          entry.strokeForward = strokeForward;
+          entry.strokeInverse = {
+            pageId: page.id,
+            upsert: beforeStrokes,
+            removeIds: [],
+          };
+          this.emitCollabOp('stroke:patch', this.currentPageIndex, strokeForward);
+        }
+        if (afterImages.length > 0) {
+          const imageForward: CollabImagePatchPayload = {
+            pageId: page.id,
+            upsert: afterImages,
+            removeIds: [],
+          };
+          entry.imageForward = imageForward;
+          entry.imageInverse = {
+            pageId: page.id,
+            upsert: beforeImages,
+            removeIds: [],
+          };
+          this.emitCollabImagePatch(this.currentPageIndex, imageForward);
+        }
+        this.pushCollabUndo(page.id, entry);
       }
     }
     this.collabTransformBeforeStrokes = [];
+    this.collabTransformBeforeImages = [];
     this.transformSession = null;
     this.redrawStaticLayer();
     this.redrawActiveLayer();
@@ -2846,6 +3164,7 @@ export class CanvasEngine {
         this.activePointerId = null;
         this.transformSession = null;
         this.collabTransformBeforeStrokes = [];
+        this.collabTransformBeforeImages = [];
         this.touchDownPos = null;
         this.touchMoved = true;
         if (wasTransforming) {
@@ -3247,7 +3566,10 @@ export class CanvasEngine {
               upsert: removed,
               removeIds: added.map((s) => s.id),
             };
-            this.pushCollabUndo(page.id, { forward, inverse });
+            this.pushCollabUndo(page.id, {
+              strokeForward: forward,
+              strokeInverse: inverse,
+            });
             this.emitCollabOp('stroke:patch', this.currentPageIndex, forward);
           }
         }
@@ -3298,17 +3620,17 @@ export class CanvasEngine {
               ),
             };
             this.pushCollabUndo(page.id, {
-              forward: { pageId: page.id, upsert: [cloneStroke(freehandStroke)], removeIds: [] },
-              inverse: { pageId: page.id, upsert: [], removeIds: [committedStroke.id] },
+              strokeForward: { pageId: page.id, upsert: [cloneStroke(freehandStroke)], removeIds: [] },
+              strokeInverse: { pageId: page.id, upsert: [], removeIds: [committedStroke.id] },
             });
             this.pushCollabUndo(page.id, {
-              forward: { pageId: page.id, upsert: [cloneStroke(committedStroke)], removeIds: [] },
-              inverse: { pageId: page.id, upsert: [cloneStroke(freehandStroke)], removeIds: [] },
+              strokeForward: { pageId: page.id, upsert: [cloneStroke(committedStroke)], removeIds: [] },
+              strokeInverse: { pageId: page.id, upsert: [cloneStroke(freehandStroke)], removeIds: [] },
             });
           } else {
             this.pushCollabUndo(page.id, {
-              forward: { pageId: page.id, upsert: [cloneStroke(committedStroke)], removeIds: [] },
-              inverse: { pageId: page.id, upsert: [], removeIds: [committedStroke.id] },
+              strokeForward: { pageId: page.id, upsert: [cloneStroke(committedStroke)], removeIds: [] },
+              strokeInverse: { pageId: page.id, upsert: [], removeIds: [committedStroke.id] },
             });
           }
           this.emitCollabOp('stroke:patch', this.currentPageIndex, {
@@ -3517,8 +3839,7 @@ export class CanvasEngine {
       if (!entry) return;
       hist.redo.push(entry);
       this.clearSelection();
-      this.applyStrokePatchLocal(entry.inverse);
-      this.emitCollabOp('stroke:patch', this.currentPageIndex, entry.inverse);
+      this.applyCollabHistoryStep(entry, 'undo');
       this.notifyAllState();
       return;
     }
@@ -3539,8 +3860,7 @@ export class CanvasEngine {
       if (!entry) return;
       hist.undo.push(entry);
       this.clearSelection();
-      this.applyStrokePatchLocal(entry.forward);
-      this.emitCollabOp('stroke:patch', this.currentPageIndex, entry.forward);
+      this.applyCollabHistoryStep(entry, 'redo');
       this.notifyAllState();
       return;
     }
@@ -3913,3 +4233,15 @@ export class CanvasEngine {
     this.callbacks.onPageChanged(this.currentPageIndex, this.pages.length);
   }
 }
+
+/*los cambios del paso 4 son: "Realiza estos cambios en los codigos de mi respositorio:Auth: el invitado envía auth:hello; el Host valida el token y responde auth:ok.
+
+Snapshot inicial + manifiesto: el Host exporta engine.exportNotebookState() y assetManager.exportReferencedAssets(notebook), calcula tamaño y SHA-256 (cuando crypto.subtle está disponible) y envía sync:state (directo si ocupa <= 12 KB, o fragmentado en binario con frameKind = 0x02 si supera ese tamaño) junto con assetsManifest.
+
+Primer pintado inmediato: el invitado ejecuta engine.importNotebookState(notebook, { force: true, applyToolState: false }) para ver páginas y trazos al instante sin pisar sus ajustes locales de lápiz ni palma.
+
+Negociación y caché en IndexedDB: el invitado consulta su almacén pizarra-collab-assets (separado del activePdf personal para no pisar tu cuaderno local ni en pruebas con dos pestañas). Solo pide por assets:request los IDs que faltan o no coinciden en tamaño/hash.
+
+Transferencia fragmentada secuencial: el Host (o un Editor cuando sube un activo nuevo) envía asset:start → chunks binarios <= 16 KB controlados por bufferedAmount / bufferedAmountLowThreshold → asset:end.
+
+Persistencia y render: el invitado valida tamaño y SHA-256, guarda el Blob en IndexedDB, lo hidrata en AssetManager (sin pisar el almacenamiento primario), precarga la página PDF visible (bakePdfPages), llama engine.redrawStaticLayer(), refresca assetDrawer y responde asset:ack." solo faltan los cambios del canvas-engine y el main, busca una forma de hacerlo, aunque sea pasandome completo solo el canvas-engine y en el siguiente mensaje el main, o me pasas en este mensage un cuarto del canvas engine, en el siguiente otro cuarto y asi sucesivamente, pero que pueda completarlo sin tener que fijarme en que parte sacar cada cosa o pegar otra con tus instrucciones que son muy enredadas */

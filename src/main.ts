@@ -1787,6 +1787,7 @@ window.addEventListener('pagehide', () => {
     void import('./collab/debug-panel').then(({ mountCollabDebugPanel }) => {
       mountCollabDebugPanel({
         engine,
+        assetManager,
         setLocalSavePaused: (paused) => {
           localSavePaused = paused;
         },
@@ -1796,6 +1797,9 @@ window.addEventListener('pagehide', () => {
           if (!pagesDrawer.classList.contains('hidden')) {
             renderDrawerThumbnails();
           }
+        },
+        onAssetsUpdated: () => {
+          assetDrawer?.refresh();
         },
       });
     });

@@ -333,7 +333,7 @@ export function recognizeGeometricShape(rawPoints: StrokePoint[]): RecognizedSha
   const endPt = rawPoints[rawPoints.length - 1];
   const endGap = dist(startPt, endPt);
 
-  // 1. deteccion para linea recta
+  // deteccion para linea recta
   const straightness = endGap / arcLen;
   if (straightness >= 0.915) {
     let maxDev = 0;
@@ -359,7 +359,7 @@ export function recognizeGeometricShape(rawPoints: StrokePoint[]): RecognizedSha
     }
   }
 
-  // 2. verificacion trazo contorno cerrado
+  // verificacion para trazo contorno cerrado
   const closeThreshold = Math.max(36, arcLen * 0.24, diag * 0.32);
   if (endGap > closeThreshold) return null;
 
@@ -413,7 +413,7 @@ export function recognizeGeometricShape(rawPoints: StrokePoint[]): RecognizedSha
   const meanRadialError = radialErrorSum / loop.length;
   const meanRectError = rectErrorSum / loop.length;
 
-  // 3. circulo y ovalo (todas las direcciones)
+  // circulo y ovalo (en todas las direcciones)
   if (
     meanRadialError <= 0.135 &&
     bboxFill >= 0.62 &&
